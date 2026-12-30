@@ -2,7 +2,7 @@
 
 import { Engine, TICK_MINUTES } from './lib/engine.js';
 import { chromePorts } from './lib/chrome-ports.js';
-import { wireEvents, TICK_ALARM } from './lib/wiring.js';
+import { wireEvents, TICK_ALARM, injectOpenPages } from './lib/wiring.js';
 
 const engine = new Engine(chromePorts());
 globalThis.ebb = { engine }; // handy in the service worker console; the smoke test uses it too
@@ -19,8 +19,11 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   setupMenus();
   await ensureAlarm();
   const result = await run('install', reason);
-  if (result?.webTabIds?.length) await injectContentScript(result.webTabIds);
+  // Existing documents need the script once. New loads get it through the manifest.
+  const ready = injectOpenPages(result?.webTabIds || [], (tabId) =>
+    chrome.scripting.executeScript({ target: { tabId }, files: ['content/content.js'] }));
   if (reason === 'install') await chrome.tabs.create({ url: chrome.runtime.getURL('welcome/index.html') });
+  await ready;
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -31,17 +34,6 @@ chrome.runtime.onStartup.addListener(() => {
 async function ensureAlarm() {
   if (!(await chrome.alarms.get(TICK_ALARM))) {
     await chrome.alarms.create(TICK_ALARM, { periodInMinutes: TICK_MINUTES, delayInMinutes: TICK_MINUTES });
-  }
-}
-
-/** Pages that were already open when Ebb was installed or updated don't have its content script. */
-async function injectContentScript(tabIds) {
-  for (let i = 0; i < tabIds.length; i += 8) {
-    await Promise.all(
-      tabIds.slice(i, i + 8).map((tabId) =>
-        chrome.scripting.executeScript({ target: { tabId }, files: ['content/content.js'] }).catch(() => {}),
-      ),
-    );
   }
 }
 

@@ -69,6 +69,9 @@ test('mission: confirmation pages in several languages', () => {
     { url: 'https://tienda.example.es/x', headings: ['Tu pedido ha sido confirmado'] },
   ];
   for (const signals of yes) assert.ok(detectMission(signals), JSON.stringify(signals));
+  for (const signals of yes) {
+    assert.equal(detectMission({ ...signals, hasReference: false })?.kind, detectMission(signals).kind);
+  }
   assert.equal(detectMission(yes[2]).kind, 'booking');
   assert.equal(detectMission(yes[3]).kind, 'application');
   assert.equal(detectMission(yes[9]).kind, 'booking');
@@ -82,6 +85,7 @@ test('mission: ordinary pages are not mistaken for confirmations', () => {
     { url: 'https://shop.example/product/desk', headings: ['Order now and get free shipping'] },
     { url: 'https://blog.example/how-to-track-your-order', title: 'How to find your order number', hasReference: true },
     { url: 'https://site.example/thank-you', title: 'Thanks for subscribing' },
+    { url: 'https://site.example/thank-you', title: 'Thanks', hasReference: true },
     { url: 'not a url', title: 'Thank you for your order' },
     { url: 'https://shop.example/checkout', headings: ['Your order will be confirmed by email'] },
     { url: 'https://help.example/orders', headings: ['How to view your order confirmation'] },

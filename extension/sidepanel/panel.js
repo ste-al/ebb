@@ -16,6 +16,8 @@ const act = (action, args = {}) => send({ type: 'panel:do', action, windowId: cu
 let currentWindowId = null;
 let state = null;
 let view = 'now';
+let nowQuery = '';
+let nowOffset = 0;
 const PAGE_SIZE = 60;
 const library = { q: '', limit: PAGE_SIZE, items: [], total: 0 };
 
@@ -159,11 +161,12 @@ async function refresh() {
   }
   refreshing = true;
   try {
-    state = await send({ type: 'panel:state', windowId: currentWindowId ?? undefined });
-    if (state) {
-      render();
-      if (view === 'library') await loadLibrary();
-    }
+    const request = { type: 'panel:state', view, windowId: currentWindowId ?? undefined, q: nowQuery, offset: nowOffset };
+    const result = await send(request);
+    if (view !== request.view || nowQuery !== request.q || nowOffset !== request.offset) return;
+    state = result;
+    render();
+    if (view === 'library') await loadLibrary();
   } catch (err) {
     console.warn('Ebb panel: refresh failed', err);
   } finally {
@@ -177,7 +180,7 @@ async function refresh() {
 
 function refreshSoon() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(refresh, 150);
+  if (document.visibilityState === 'visible') refreshTimer = setTimeout(refresh, 150);
 }
 
 async function setSetting(patch) {
@@ -203,7 +206,7 @@ function render() {
   const pause = $('#pause');
   pause.setAttribute('aria-pressed', String(state.settings.paused));
   pause.textContent = state.settings.paused ? 'Paused' : 'Pause';
-  $('#later-count').textContent = state.later.length ? String(state.later.length) : '';
+  $('#later-count').textContent = state.laterCount ? String(state.laterCount) : '';
   renderBanners();
   if (view === 'now') renderNow();
   if (view === 'later') renderLater();
@@ -322,7 +325,8 @@ function huntBlock(hunt) {
   if (hunt.counts.shelved) counts.push(`${hunt.counts.shelved} on the Shelf`);
   const inView = hunt.tabs.filter((t) => t.stage !== 'shelved');
   const shelved = hunt.tabs.filter((t) => t.stage === 'shelved');
-  const actions = hunt.id
+  // A task action affects every tab in the task, even the ones outside a filtered page.
+  const actions = hunt.id && !state.page.filtered
     ? [
         inView.some((t) => !t.active)
           ? iconButton('shelf', 'Shelve this task’s tabs', () => run(act('shelve-hunt', { huntId: hunt.id }), (r) => `Shelved ${plural(r?.count || 0, 'tab')}.`))
@@ -338,7 +342,8 @@ function huntBlock(hunt) {
     ),
     inView.length ? h('ul', { class: 'rows' }, inView.map(tabRow)) : null,
     shelved.length
-      ? h('details', { class: 'shelved-rows' }, h('summary', { text: `On the Shelf · ${shelved.length}` }), h('ul', { class: 'rows' }, shelved.map(tabRow)))
+      ? h('details', { class: 'shelved-rows', 'data-key': `shelf-${hunt.tabs[0].windowId}-${hunt.id}`, open: state.page.filtered || (!inView.length && state.page.total > state.page.limit) },
+          h('summary', { text: `On the Shelf · ${shelved.length}` }), h('ul', { class: 'rows' }, shelved.map(tabRow)))
       : null,
   );
 }
@@ -347,35 +352,37 @@ function windowBlock(w, many) {
   const blocks = [];
   if (w.steady.length) {
     blocks.push(
-      h('details', { class: 'steady' },
+      h('details', { class: 'steady', 'data-key': `steady-${w.windowId}`, open: state.page.filtered || state.page.total > state.page.limit },
         h('summary', {}, h('strong', { text: `Always here · ${w.steady.length}` }), h('span', { text: '  pinned, apps and kept tabs' })),
         h('ul', { class: 'rows' }, w.steady.map(tabRow))),
     );
   }
   for (const hunt of w.hunts) blocks.push(huntBlock(hunt));
   if (!many) return blocks;
-  const count = w.steady.length + w.hunts.reduce((n, hunt) => n + hunt.tabs.length, 0);
-  return h('details', { class: 'window', open: w.current },
-    h('summary', {}, w.current ? 'This window' : 'Another window', h('span', { class: 'muted', text: ` · ${plural(count, 'tab')}` })),
+  return h('details', { class: 'window', 'data-key': `window-${w.windowId}`, open: w.current || state.page.filtered || state.page.total > state.page.limit },
+    h('summary', {}, w.current ? 'This window' : 'Another window', h('span', { class: 'muted', text: ` · ${plural(w.count, 'tab')}` })),
     blocks);
 }
 
 function renderNow() {
-  const root = $('#view-now');
+  const root = $('#now-list');
+  const { offset, total, limit, multipleWindows } = state.page;
+  nowOffset = offset;
+  $('#now-tools').hidden = !nowQuery && total <= limit;
+  $('#now-prev').disabled = offset === 0;
+  $('#now-next').disabled = offset + limit >= total;
+  $('#now-range').textContent = total ? `${offset + 1}–${Math.min(offset + limit, total)} of ${total}` : '0 matches';
   const scroll = document.scrollingElement.scrollTop;
-  const openDetails = new Set([...root.querySelectorAll('details[open]')].map((d) => d.dataset.key));
+  const previous = new Map([...root.querySelectorAll('details')].map((d) => [d.dataset.key, d.open]));
   root.replaceChildren();
   if (!state.windows.length) {
-    root.append(empty('No tabs to show.'));
+    root.append(empty(nowQuery ? 'No matching tabs.' : 'No tabs to show.'));
     return;
   }
-  const many = state.windows.length > 1;
-  for (const w of state.windows) root.append(...[windowBlock(w, many)].flat());
+  for (const w of state.windows) root.append(...[windowBlock(w, multipleWindows)].flat());
   // Keep disclosure state and scroll position across live refreshes.
-  for (const [i, d] of [...root.querySelectorAll('details')].entries()) {
-    const summary = d.querySelector('summary')?.textContent || '';
-    d.dataset.key = `${i}:${summary.replace(/\d+/g, '')}`;
-    if (openDetails.has(d.dataset.key)) d.open = true;
+  for (const d of root.querySelectorAll('details')) {
+    if (previous.has(d.dataset.key)) d.open = previous.get(d.dataset.key);
   }
   document.scrollingElement.scrollTop = scroll;
 }
@@ -663,8 +670,8 @@ function show(next) {
     tab.tabIndex = selected ? 0 : -1;
   }
   for (const section of document.querySelectorAll('main > section')) section.hidden = section.dataset.view !== view;
-  if (state) render();
-  if (view === 'library') loadLibrary();
+  if (view === 'now') $('#now-prev').disabled = $('#now-next').disabled = true;
+  refresh();
 }
 
 function bind() {
@@ -680,6 +687,24 @@ function bind() {
     tab.focus();
   });
   $('#pause').addEventListener('click', () => setSetting({ paused: !state?.settings?.paused }));
+  let nowTimer;
+  $('#now-q').addEventListener('input', (e) => {
+    clearTimeout(nowTimer);
+    nowQuery = e.target.value;
+    nowOffset = 0;
+    $('#now-list').replaceChildren();
+    $('#now-prev').disabled = $('#now-next').disabled = true;
+    nowTimer = setTimeout(refresh, 150);
+  });
+  for (const [id, delta] of [['#now-prev', -1], ['#now-next', 1]]) {
+    $(id).addEventListener('click', () => {
+      if (!state?.page) return;
+      nowOffset = state.page.offset + delta * state.page.limit;
+      $('#now-prev').disabled = $('#now-next').disabled = true;
+      $('#now-list').replaceChildren();
+      refresh();
+    });
+  }
   let searchTimer = null;
   $('#library-q').addEventListener('input', (e) => {
     clearTimeout(searchTimer);
@@ -714,7 +739,6 @@ async function init() {
   } catch {
     // Use the default view.
   }
-  await refresh();
   show(['now', 'later', 'library', 'ledger', 'settings'].includes(saved) ? saved : 'now');
 }
 

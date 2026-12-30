@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The Now panel shows up to 60 tabs at a time. In large sessions you can search by tab title, address or task across all windows, including pinned and shelved tabs.
+- Installing or updating Ebb prioritizes active pages and skips unloaded tabs. Restart recovery works in small batches so the panel can respond while tabs settle.
+- Page loads no longer scan the entire tab list to count related tabs. Shelf titles update once per batch, and inactive panel views skip their detailed data reads.
 - *Send to Later* keeps the tab's reading position and media time, including when it moves to the Library. Older Later links no longer overwrite a newer archive of the same page.
 - Undo remembers separate copies of a page and their original windows. After a partial Undo or Reopen, the remaining tabs stay available for another try.
 - Submitting a form that the site rejects keeps the draft protected. Delayed page responses can no longer clear a newer draft warning or scroll a different page.

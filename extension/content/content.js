@@ -193,6 +193,7 @@
       .slice(0, 12)
       .map((h) => clean(collectText(h, 200, SKIP_FOR_SIGNALS), 200))
       .filter(Boolean);
+    if (!source) return { title: document.title, headings, hasReference: false };
     let hasReference = false;
     try {
       const re = new RegExp(String(source), String(flags || '').replace(/[^imsu]/g, ''));
@@ -405,7 +406,7 @@
         sendResponse(capture(Boolean(msg.text)));
         break;
       case 'ebb:signals':
-        sendResponse(signals(msg.reference, msg.flags));
+        sendResponse(msg.url && msg.url !== location.href ? null : signals(msg.reference, msg.flags));
         break;
       case 'ebb:restore':
         restore(msg.freeze, msg.url);

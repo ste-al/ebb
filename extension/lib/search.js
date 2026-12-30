@@ -30,6 +30,8 @@ const ENGINES = [
  * @param {string} url
  */
 export function parseSearch(url) {
+  // Every supported engine stores its query in URLSearchParams.
+  if (typeof url !== 'string' || !url.includes('?')) return null;
   let u;
   try {
     u = new URL(url);

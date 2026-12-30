@@ -50,10 +50,25 @@ const SHOPPING_HOSTS = [
   'bestbuy.com', 'walmart.com', 'target.com', 'temu.com', 'shein.com',
 ];
 
-function hostIn(host, list, suffixes = []) {
-  if (list.includes(host)) return true;
-  if (list.some((h) => host.endsWith('.' + h))) return true;
-  return suffixes.some((s) => host.endsWith(s));
+// Build the lookup once per worker. On a large install, walk the labels of each host
+// instead of comparing every tab against every entry in every list.
+const HOST_KINDS = new Map();
+for (const [kind, domains] of [
+  ['app', APP_HOSTS], ['video', VIDEO_HOSTS], ['doc', DOC_HOSTS], ['reference', REFERENCE_HOSTS],
+  ['news', NEWS_HOSTS], ['social', SOCIAL_HOSTS], ['shopping', SHOPPING_HOSTS],
+]) {
+  for (const domain of domains) HOST_KINDS.set(domain, kind);
+}
+
+function domainKind(host) {
+  for (let domain = host; domain; ) {
+    const kind = HOST_KINDS.get(domain);
+    if (kind) return kind;
+    const dot = domain.indexOf('.');
+    if (dot === -1) break;
+    domain = domain.slice(dot + 1);
+  }
+  return 'other';
 }
 
 /**
@@ -63,20 +78,19 @@ function hostIn(host, list, suffixes = []) {
 export function classify(url) {
   if (!isWebUrl(url)) return 'internal';
   const host = hostOf(url);
-  if (hostIn(host, APP_HOSTS)) return 'app';
+  const kind = domainKind(host);
+  if (kind === 'app') return kind;
   if (parseSearch(url)) return 'search';
   if (/^(amazon|ebay)\.[a-z.]+$/.test(host)) return 'shopping';
-  if (hostIn(host, VIDEO_HOSTS)) return 'video';
-  if (hostIn(host, DOC_HOSTS, DOC_SUFFIXES)) return 'doc';
-  if (host.startsWith('docs.') || hostIn(host, REFERENCE_HOSTS, REFERENCE_SUFFIXES)) return 'reference';
-  if (host.startsWith('news.') || hostIn(host, NEWS_HOSTS)) return 'news';
-  if (hostIn(host, SOCIAL_HOSTS)) return 'social';
-  if (hostIn(host, SHOPPING_HOSTS)) return 'shopping';
-  return 'other';
+  if (kind === 'video') return kind;
+  if (kind === 'doc' || DOC_SUFFIXES.some((suffix) => host.endsWith(suffix))) return 'doc';
+  if (kind === 'reference' || host.startsWith('docs.') || REFERENCE_SUFFIXES.some((suffix) => host.endsWith(suffix))) return 'reference';
+  return host.startsWith('news.') ? 'news' : kind;
 }
 
 /** True when the user listed this host (or a parent domain) as never-tidy. */
 export function isExempt(url, exemptHosts = []) {
+  if (!exemptHosts.length) return false;
   const host = hostOf(url);
   if (!host) return false;
   return exemptHosts
