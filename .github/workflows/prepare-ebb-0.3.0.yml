@@ -1,0 +1,60 @@
+name: Prepare Ebb 0.3.0 draft
+on:
+  push:
+    branches: ['codex/prepare-ebb-0.3.0']
+
+# Only the requested build may be staged. Publication stays manual.
+permissions:
+  contents: write
+
+jobs:
+  draft:
+    if: github.repository == 'ste-al/ebb' && github.event.created
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TARGET: '76d8d6e61b246a918362af693456e689bb727a3c'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - name: Rebuild the tested archive and verify its checksum
+        run: |
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          node scripts/check-extension.js
+          node scripts/pack.js
+          echo '8214de9477824bcdbbaa43ad1ad8811b4d1575e4b9a4ea78228de909d5d40a84  dist/ebb-0.3.0.zip' | sha256sum --check
+      - name: Save as an unpublished draft with the verified ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ste-al/ebb
+          NOTES: |-
+            Ebb 0.3.0 makes it easier to find and recover tabs when you start Chrome with thousands already open.
+
+            ## What's new
+
+            - **Faster startup.** Ebb prioritizes active pages, skips unloaded tabs during installation and updates, and restores sessions in small batches.
+            - **Search across windows.** The Now panel shows up to 60 tabs at a time. Search by title, address or task to find any tab, including pinned and shelved tabs. The Library also loads 60 entries at a time.
+            - **More reliable recovery.** Send to Later saves your reading position and media time. Undo restores duplicate tabs to their own windows and positions. If only some tabs reopen, you can retry the rest.
+            - **Better draft protection.** Ebb checks for unsaved typing before closing or unloading a page. If a site rejects a form, your draft stays protected.
+
+            ## Install or update
+
+            Requires Chrome 116 or later. Download **ebb-0.3.0.zip** from the release assets.
+
+            - **New installation** — Extract the ZIP to a folder you plan to keep. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
+            - **Updating** — Replace the files in your existing extension folder and click **Reload** on Ebb's card in `chrome://extensions`. Keep Ebb installed to preserve your local data.
+
+            [Full changelog](https://github.com/ste-al/ebb/blob/76d8d6e61b246a918362af693456e689bb727a3c/CHANGELOG.md#030)
+
+            **ZIP SHA-256** `8214de9477824bcdbbaa43ad1ad8811b4d1575e4b9a4ea78228de909d5d40a84`
+        run: |
+          gh api "repos/$GH_REPO/releases" | jq -e 'all(.[]; .tag_name != "v0.3.0")'
+          gh release create v0.3.0 dist/ebb-0.3.0.zip \
+            --draft --target "$TARGET" \
+            --title 'Ebb 0.3.0 — Faster startup and tab recovery' --notes "$NOTES"
