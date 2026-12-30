@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- *Send to Later* keeps the tab's reading position and media time, including when it moves to the Library. Older Later links no longer overwrite a newer archive of the same page.
+- Undo remembers separate copies of a page and their original windows. After a partial Undo or Reopen, the remaining tabs stay available for another try.
+- Submitting a form that the site rejects keeps the draft protected. Delayed page responses can no longer clear a newer draft warning or scroll a different page.
+- The Library opens with the newest 60 entries and reads the next page on demand. Undo and Reopen look up just their own batch.
 - Tidying, Fresh start and task completion check the page for unsaved typing before discarding or closing it. If Chrome refuses a close or the user selects a tab during a batch, Ebb keeps the live tab and counts only completed actions.
 - Page snippets and confirmation checks skip editable text, including articles and headings inside rich-text editors.
 - Restarting Chrome during tab recovery preserves task membership across both launches. Recovery can resume after an interrupted Library write.

@@ -134,3 +134,68 @@ test('Later links unread for two weeks move to the Library', async () => {
   assert.equal(item.reason, 'later-expired');
   assert.equal(t.state.counts.later, 0);
 });
+
+test('the Later allowance belongs to the source page, including single-page app routes', async () => {
+  const t = await setup({ settings: { laterAllow: 1 } });
+  const src = await t.open('https://example.com/#/reading');
+  assert.ok(t.tab(await t.background(src, 'https://news.example/1')));
+  await t.navigate(src, 'https://example.com/#/work');
+  assert.ok(t.tab(await t.background(src, 'https://news.example/2')));
+  await t.navigate(src, 'https://example.com/?utm_source=share#/work');
+  assert.equal(t.tab(await t.background(src, 'https://news.example/3')), null);
+  assert.deepEqual((await t.items('later')).map((item) => item.url), ['https://news.example/3']);
+});
+
+for (const expire of [false, true]) {
+  test(`a tab sent to Later keeps its place when opened ${expire ? 'after expiry from the Library' : 'directly'}`, async () => {
+    const t = await setup();
+    const url = 'https://example.com/tutorial';
+    const tabId = await t.open(url);
+    const huntId = t.rec(tabId).huntId;
+    t.browser.scroll(tabId, 2250, 0.6);
+    t.browser.tabs.get(tabId).page.media = [{ currentTime: 65, duration: 300, paused: true }];
+    await t.open('https://example.com/other');
+    await t.act('later-tab', { tabId });
+    t.browser.closed = [];
+    if (expire) {
+      t.browser.time += 15 * DAY;
+      await t.use(1);
+    }
+    const [item] = await t.items(expire ? 'library' : 'later');
+    await t.act(expire ? 'restore-item' : 'open-later', { id: item.id });
+    const back = t.browser.allViews().find((tab) => tab.url === url);
+    assert.equal(t.rec(back.id).huntId, huntId);
+    assert.equal(t.browser.restores.at(-1)?.freeze.scrollY, 2250);
+    assert.equal(t.browser.restores.at(-1).freeze.media[0].currentTime, 65);
+  });
+}
+
+test('an expired queued link cannot replace a more recently archived page or break its Undo', async () => {
+  const t = await setup();
+  const url = 'https://example.com/reading';
+  await t.engine.dispatch('addLater', { url, title: 'Old link' });
+  t.browser.time += 15 * DAY;
+  await t.open(url);
+  await t.open('https://example.com/elsewhere');
+  const { batchId } = await t.act('fresh-start');
+  const [saved] = await t.items();
+  await t.use(1);
+  assert.deepEqual(await t.items(), [saved]);
+  assert.equal((await t.items('later')).length, 0);
+  assert.equal((await t.act('undo', { batchId })).count, 1);
+});
+
+test('when several Later copies expire together the newest reading position wins', async () => {
+  const t = await setup();
+  const url = 'https://example.com/essay';
+  for (const scrollY of [350, 2400]) {
+    const tabId = await t.open(url);
+    t.browser.scroll(tabId, scrollY);
+    await t.act('later-tab', { tabId });
+    t.browser.time += 1000;
+  }
+  t.browser.time += 15 * DAY;
+  await t.engine.dispatch('expireLater', t.browser.time);
+  assert.deepEqual((await t.items()).map((item) => item.freeze.scrollY), [2400]);
+  assert.equal((await t.items('later')).length, 0);
+});

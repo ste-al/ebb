@@ -70,6 +70,15 @@ test('no offer for small tasks, ordinary pages, or twice within six hours', asyn
   assert.equal(t2.browser.toasts.length, 2, 'offered again after six hours');
 });
 
+test('late confirmation signals cannot mark a different page as finished', async () => {
+  const t = await setup();
+  const { s } = await shoppingHunt(t);
+  const signals = { title: 'Order confirmed', headings: ['Thank you for your order!'], hasReference: true };
+  const toast = await t.engine.dispatch('onPageSignals', s, signals, CONFIRM);
+  assert.equal(toast, null);
+  assert.ok(!t.hunt(s).offeredAt);
+});
+
 test('turning the offer off in settings silences it', async () => {
   const t = await setup({ settings: { mission: false } });
   const { results } = await shoppingHunt(t);
@@ -108,6 +117,126 @@ test('Done on a hunt in the panel tucks it away without a confirmation page', as
   assert.equal(res.count, 4);
   for (const id of [s, ...results]) assert.equal(t.tab(id), null);
   assert.ok(t.tab(elsewhere));
+});
+
+test('Undo restores separate copies of the same page in their original windows with their own positions', async () => {
+  const t = await setup();
+  const windows = [t.browser.focusedWindow, t.browser.openWindow()];
+  const expected = [];
+  for (const [i, windowId] of windows.entries()) {
+    const url = `https://example.com/essay#section-${i}`;
+    const id = await t.open(url, { windowId });
+    const scrollY = (i + 1) * 1000;
+    t.browser.scroll(id, scrollY);
+    expected.push({ url, windowId, scrollY, huntId: t.rec(id).huntId });
+    await t.open('https://example.com/current', { windowId });
+  }
+  const { batchId, count } = await t.act('fresh-start');
+  assert.equal(count, 2);
+  assert.equal((await t.items()).length, 1, 'one searchable entry per page');
+  assert.equal((await t.act('undo', { batchId })).count, 2);
+  for (const { url, windowId, scrollY, huntId } of expected) {
+    const back = t.browser.allViews().find((tab) => tab.url === url);
+    assert.equal(back.windowId, windowId);
+    assert.equal(back.discarded, true);
+    assert.equal(t.rec(back.id).huntId, huntId);
+    await t.activate(back.id);
+    assert.equal(t.browser.tabs.get(back.id).page.scrollY, scrollY);
+  }
+  assert.deepEqual(await t.items(), []);
+});
+
+test('opening one Library row before Undo preserves the other copy of the page', async () => {
+  const t = await setup();
+  const url = 'https://example.com/essay';
+  await t.open(url + '#first');
+  await t.open(url + '#second');
+  await t.open('https://example.com/current');
+  const { batchId } = await t.act('fresh-start');
+  const [page] = await t.items();
+  assert.equal((await t.act('restore-item', { id: page.id })).ok, true);
+  assert.equal((await t.act('undo', { batchId })).count, 1);
+  assert.deepEqual(t.browser.allViews().map((tab) => tab.url).filter((u) => u.startsWith(url)).sort(),
+    [url + '#first', url + '#second']);
+  assert.deepEqual(await t.items(), []);
+});
+
+test('a task toast cannot undo a batch containing another task’s copy of a page', async () => {
+  const t = await setup();
+  const { s } = await shoppingHunt(t, 2);
+  const { batchId } = await t.engine.dispatch('tuckHunt', t.rec(s).huntId, s);
+  await t.settle();
+  const item = (await t.items()).find((page) => page.reason === 'mission');
+  await t.browser.repo.put('library', { ...item, otherTabs: [{ ...item, huntId: 'another-task' }] });
+  const before = await t.items();
+  await t.toastAction(s, 'undo', { batchId });
+  assert.deepEqual(await t.items(), before);
+  assert.equal(t.browser.allViews().length, 1);
+});
+
+test('partial Undo keeps the receipt and retries only the tabs Chrome failed to open', async () => {
+  const t = await setup();
+  const { s, results } = await shoppingHunt(t, 2);
+  const blocked = t.tab(results[0]).url;
+  const { batchId } = await t.engine.dispatch('tuckHunt', t.rec(s).huntId, s);
+  await t.settle();
+  const create = t.engine.p.tabs.create;
+  t.engine.p.tabs.create = async (props) => props.url === blocked ? null : create(props);
+  const first = await t.act('undo', { batchId });
+  assert.equal(first.count, 1);
+  assert.equal(first.remaining, 1);
+  assert.equal(t.state.lastBatch?.id, batchId);
+  assert.deepEqual((await t.items()).map((item) => item.reason).sort(), ['mission', 'receipt']);
+  t.engine.p.tabs.create = create;
+  assert.equal((await t.act('undo', { batchId })).count, 1);
+  assert.equal(t.state.lastBatch, null);
+  assert.deepEqual(await t.items(), []);
+  assert.equal(t.browser.allViews().length, 3);
+});
+
+test('a stale Resume or an empty Undo cannot open unrelated Library pages', async () => {
+  const t = await setup();
+  const tabId = await t.open('https://example.com/unrelated');
+  const huntId = t.rec(tabId).huntId;
+  await t.open('https://example.com/here');
+  await t.act('archive-tab', { tabId });
+  assert.equal((await t.act('reopen-hunt', { huntId })).count, 0);
+  assert.equal((await t.act('undo', { batchId: null })).count, 0);
+  assert.equal((await t.items()).length, 1);
+});
+
+test('an interrupted Fresh start still offers Undo for the pages already closed', async () => {
+  const t = await setup();
+  const first = 'https://example.com/first';
+  const second = 'https://example.com/second';
+  await t.open(first);
+  await t.open(second);
+  await t.open('https://example.com/here');
+  const put = t.browser.repo.put;
+  t.browser.repo.put = async (store, item, ...args) => {
+    if (store === 'library' && item.url === second) throw new Error('interrupted write');
+    await put(store, item, ...args);
+  };
+  await assert.rejects(t.act('fresh-start'), /interrupted write/);
+  t.browser.repo.put = put;
+  await t.settle();
+  const batch = (await t.message({ type: 'panel:state' })).lastBatch;
+  assert.equal(batch.count, 1);
+  assert.equal((await t.act('undo', { batchId: batch.id })).count, 1);
+  assert.deepEqual(t.browser.allViews().map((tab) => tab.url).sort(), [first, 'https://example.com/here', second]);
+});
+
+test('a late update from Undo cannot unload a different page in the same tab', async () => {
+  const t = await setup();
+  const url = 'https://example.com/archived';
+  const tabId = await t.open(url);
+  await t.open('https://example.com/reading');
+  const stale = t.tab(tabId);
+  t.state.pendingDiscard[tabId] = url;
+  t.browser.tabs.get(tabId).url = 'https://example.com/current';
+  await t.engine.dispatch('onTabUpdated', tabId, { title: 'Old tab' }, stale);
+  assert.equal(t.tab(tabId).discarded, false);
+  assert.equal(t.state.pendingDiscard[tabId], undefined);
 });
 
 for (const action of ['fresh-start', 'tuck-hunt']) {

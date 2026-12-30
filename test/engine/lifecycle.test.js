@@ -77,6 +77,29 @@ test('unsaved input reported by the page protects the tab until it is cleared', 
   assert.equal(t.tab(form).discarded, true);
 });
 
+test('a late clean capture cannot clear a newer draft warning', async () => {
+  const t = await setup();
+  const id = await t.open('https://example.com/editor');
+  const request = await t.engine.dispatch('captureRequest', id);
+  await t.message({ type: 'ebb:dirty', dirty: true }, { tab: t.tab(id) });
+  await t.engine.dispatch('applyCapture', id, { dirty: false, scrollY: 700 }, request);
+  assert.equal(t.rec(id).dirty, true);
+});
+
+test('a new address cannot inherit the previous page’s scroll or media position', async () => {
+  const t = await setup();
+  const id = await t.open('https://example.com/first');
+  t.browser.scroll(id, 1200);
+  await t.open('https://example.com/other');
+  assert.equal(t.rec(id).freeze.scrollY, 1200);
+  await t.navigate(id, 'https://example.com/next');
+  t.browser.tabs.get(id).noContentScript = true;
+  await t.act('archive-tab', { tabId: id });
+  const [item] = await t.items();
+  assert.equal(item.url, 'https://example.com/next');
+  assert.equal(item.freeze, null);
+});
+
 test('a last-minute draft survives direct-to-Library tidying even after an earlier clean capture', async () => {
   const t = await setup({ settings: { useShelf: false } });
   const draft = await t.open('https://example.com/compose');

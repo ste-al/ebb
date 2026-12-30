@@ -6,13 +6,18 @@ const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
 const $ = (selector, root = document) => root.querySelector(selector);
-const send = (msg) => chrome.runtime.sendMessage(msg);
+async function send(msg) {
+  const result = await chrome.runtime.sendMessage(msg);
+  if (result?.ok === false) throw new Error(result.error || 'Ebb couldn’t complete that action.');
+  return result;
+}
 const act = (action, args = {}) => send({ type: 'panel:do', action, windowId: currentWindowId ?? undefined, ...args });
 
 let currentWindowId = null;
 let state = null;
 let view = 'now';
-const library = { q: '', limit: 60, items: [], total: 0 };
+const PAGE_SIZE = 60;
+const library = { q: '', limit: PAGE_SIZE, items: [], total: 0 };
 
 // ---------------------------------------------------------------- tiny DOM helpers
 
@@ -128,8 +133,9 @@ function notice(text, action = null) {
 async function run(promise, message) {
   try {
     const res = await promise;
-    if (res && res.ok === false && res.error) notice(res.error);
-    else if (message) {
+    if (res?.remaining) {
+      notice(`Brought back ${plural(res.count, 'tab')}. ${plural(res.remaining, 'tab')} still in the Library. Try again to reopen the rest.`);
+    } else if (message) {
       const shown = typeof message === 'function' ? message(res) : message;
       if (Array.isArray(shown)) notice(...shown);
       else if (shown) notice(shown);
@@ -235,8 +241,8 @@ function resumeCard(resume) {
           h('span', { class: 'resume-text' },
             h('span', { class: 'resume-name', text: r.name, title: r.name }),
             h('span', { class: 'muted small', text: [r.open ? `${r.open} open` : '', r.closed ? `${r.closed} closed` : ''].filter(Boolean).join(' · ') })),
-          r.open ? h('button', { type: 'button', class: 'small-btn', onClick: () => run(act('focus-hunt', { huntId: r.huntId }), (res) => `Shelved ${plural(res?.count || 0, 'other tab')}.`) }, 'Focus') : null,
-          r.closed ? h('button', { type: 'button', class: 'small-btn ghost', onClick: () => run(act('reopen-hunt', { huntId: r.huntId })) }, 'Reopen') : null,
+          r.open ? h('button', { type: 'button', class: 'small-btn', onClick: () => run(act('focus-hunt', { huntId: r.huntId, batchId: resume.batchId }), (res) => `Shelved ${plural(res?.count || 0, 'other tab')}.`) }, 'Focus') : null,
+          r.closed ? h('button', { type: 'button', class: 'small-btn ghost', onClick: () => run(act('reopen-hunt', { huntId: r.huntId, batchId: resume.batchId })) }, 'Reopen') : null,
         ),
       ),
     ),
@@ -419,15 +425,25 @@ const REASONS = {
   manual: 'you closed it here',
 };
 
-async function loadLibrary() {
+let libraryRequest = 0;
+async function loadLibrary({ more = false } = {}) {
+  const request = ++libraryRequest;
+  const offset = more ? library.items.length : 0;
+  const limit = more ? PAGE_SIZE : library.limit;
+  library.limit = offset + limit; // A simultaneous refresh should keep the requested range.
   try {
-    const res = await send({ type: 'panel:library', q: library.q, limit: library.limit, offset: 0 });
-    library.items = res?.items || [];
-    library.total = res?.total || 0;
+    const res = await send({ type: 'panel:library', q: library.q, limit, offset });
+    if (request !== libraryRequest || view !== 'library') return;
+    if (more && res.total !== library.total) {
+      // The list changed while a page was open. Rebuild the visible range to avoid gaps or repeats.
+      return loadLibrary();
+    }
+    library.items = more ? library.items.concat(res.items) : res.items;
+    library.total = res.total;
+    renderLibrary();
   } catch (err) {
-    notice(String(err?.message || err));
+    if (request === libraryRequest) notice(String(err?.message || err));
   }
-  renderLibrary();
 }
 
 function renderLibrary() {
@@ -460,7 +476,7 @@ function renderLibrary() {
   );
   if (library.total > library.items.length) {
     list.append(
-      h('button', { type: 'button', class: 'more', onClick: () => { library.limit += 60; loadLibrary(); } }, `Show more (${library.total - library.items.length})`),
+      h('button', { type: 'button', class: 'more', onClick: () => loadLibrary({ more: true }) }, `Show more (${library.total - library.items.length})`),
     );
   }
 }
@@ -667,11 +683,11 @@ function bind() {
   let searchTimer = null;
   $('#library-q').addEventListener('input', (e) => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      library.q = e.target.value;
-      library.limit = 60;
-      loadLibrary();
-    }, 200);
+    libraryRequest += 1;
+    library.q = e.target.value;
+    library.limit = PAGE_SIZE;
+    $('#library-list .more')?.remove(); // The previous query's offset no longer applies.
+    searchTimer = setTimeout(() => loadLibrary(), 200);
   });
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg?.type === 'ebb:changed') refreshSoon();

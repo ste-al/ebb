@@ -99,6 +99,22 @@ test('without text snippets, nothing of the page text is kept', async () => {
   assert.ok(t.browser.messages.every((m) => m.msg.type !== 'ebb:capture' || m.msg.text === false));
 });
 
+test('opening a Library page and undoing a batch use their indexes without loading the entire Library', async () => {
+  const t = await setup();
+  await t.open('https://example.com/archive');
+  await t.open('https://example.com/here');
+  const { batchId } = await t.act('fresh-start');
+  const getAll = t.browser.repo.getAll;
+  t.browser.repo.getAll = (store, ...args) => {
+    assert.notEqual(store, 'library');
+    return getAll(store, ...args);
+  };
+  const result = await t.message({ type: 'panel:library', limit: 1, offset: 0 });
+  assert.equal(result.total, 1);
+  assert.equal(result.items[0].url, 'https://example.com/archive');
+  assert.equal((await t.act('undo', { batchId })).count, 1);
+});
+
 test('the panel says what happens next to each tab', async () => {
   const t = await setup();
   const a = await t.open('https://example.com/a', { transition: 'typed' });

@@ -27,6 +27,8 @@ class FakeEvent {
 
 export function memoryRepo(stores = {}) {
   const store = (name) => (stores[name] ||= new Map());
+  const ordered = (name, index) => [...store(name).values()].sort((a, b) =>
+    a[index] - b[index] || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return {
     stores,
     put: async (name, value, replacedIds = []) => {
@@ -34,7 +36,11 @@ export function memoryRepo(stores = {}) {
       for (const id of replacedIds) store(name).delete(id);
     },
     get: async (name, key) => clone(store(name).get(key)) ?? null,
-    getAll: async (name) => [...store(name).values()].map(clone),
+    getAll: async (name, index) => (index ? ordered(name, index) : [...store(name).values()]).map(clone),
+    recent: async (name, index, offset, limit) => ({
+      total: store(name).size,
+      items: ordered(name, index).reverse().slice(offset, offset + limit).map(clone),
+    }),
     delete: async (name, key) => void store(name).delete(key),
     clear: async (name) => void store(name).clear(),
     count: async (name) => store(name).size,

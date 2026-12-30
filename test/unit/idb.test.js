@@ -2,6 +2,24 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { indexedDB, IDBKeyRange } from 'fake-indexeddb';
 import { openRepo } from '../../extension/lib/idb.js';
+import { searchLibrary } from '../../extension/lib/library.js';
+
+test('Library pages and search use consistent newest-first order across timestamp ties', async () => {
+  const repo = openRepo({ indexedDB, IDBKeyRange, name: 'ebb-library-pages' });
+  for (const [id, archivedAt] of [['c', 10], ['a', 30], ['d', 20], ['b', 30]]) {
+    await repo.put('library', { id, archivedAt, url: `https://example.com/${id}`, title: 'Tides' });
+  }
+  for (const q of ['', 'tides example']) {
+    const first = await searchLibrary(repo, { q, limit: 1 });
+    const next = await searchLibrary(repo, { q, limit: 2, offset: 1 });
+    assert.equal(first.total, 4);
+    assert.equal(next.total, 4);
+    assert.deepEqual([...first.items, ...next.items].map((item) => item.id), ['b', 'a', 'd']);
+    assert.deepEqual(await searchLibrary(repo, { q, offset: 4 }), { total: 4, items: [] });
+    assert.deepEqual(await searchLibrary(repo, { q, limit: 0 }), { total: 4, items: [] });
+  }
+  assert.equal((await searchLibrary(repo, { q: 'undefined' })).total, 0, 'missing fields do not become search terms');
+});
 
 test('the IndexedDB repo stores, queries and prunes records', async () => {
   const repo = openRepo({ indexedDB, IDBKeyRange, name: `ebb-test-${Date.now()}` });

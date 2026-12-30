@@ -25,6 +25,7 @@ let port;
 /** Same local server, separate site (so a separate hunt): http://shop.test:<port>/ */
 const site = (name) => `http://${name}.test:${port}`;
 let browser;
+let profile;
 let worker;
 let extensionId;
 const workerErrors = [];
@@ -167,12 +168,14 @@ async function clickToastButton(page, label) {
 before(async () => {
   assert.ok(fs.existsSync(CHROME), `Chrome for Testing not found at ${CHROME}; set CHROME_PATH`);
   await startServer();
+  // Keep the profile path short enough for Chrome's IndexedDB files on Windows.
+  profile = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ebb-e2e-'));
   browser = await puppeteer.launch({
     executablePath: CHROME,
     headless: true,
     pipe: true,
     enableExtensions: [EXTENSION],
-    userDataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ebb-e2e-')),
+    userDataDir: profile,
     args: [
       '--no-sandbox',
       '--no-first-run',
@@ -207,6 +210,9 @@ function setIntro(intro) {
 after(async () => {
   await browser?.close();
   server?.close();
+  if (profile && path.dirname(fs.realpathSync(profile)) === fs.realpathSync(os.tmpdir())) {
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+  }
 });
 
 // ---------------------------------------------------------------- the tour
@@ -438,6 +444,109 @@ test('editable text stays out of page snippets and confirmation signals', async 
   await page.evaluate(() => { document.querySelector('main').contentEditable = 'true'; });
   assert.equal((await capture()).excerpt, '', 'the chosen article can itself be inside an editor');
   await page.close();
+});
+
+test('a rejected form submission keeps an unsaved draft protected until the field is cleared', async () => {
+  const url = `${base}/article/32`;
+  const page = await openPage(url);
+  const [tab] = await tabsFor(url);
+  await page.evaluate(() => {
+    document.body.innerHTML = '<form><textarea></textarea><button>Save</button></form>';
+    document.querySelector('form').addEventListener('submit', (event) => event.preventDefault());
+  });
+  await page.type('textarea', 'Unsaved message');
+  await page.click('button');
+  const capture = () => sw((id) => chrome.tabs.sendMessage(id, { type: 'ebb:capture', text: false }), tab.id);
+  assert.equal((await capture()).dirty, true);
+  assert.equal((await panel('later-tab', { tabId: tab.id })).ok, false);
+  await page.evaluate(() => { document.querySelector('textarea').value = ''; });
+  assert.equal((await capture()).dirty, false);
+  await page.close();
+});
+
+test('Send to Later brings an article back at its saved reading position', async () => {
+  const url = `${base}/article/33`;
+  const page = await openPage(url);
+  const [tab] = await tabsFor(url);
+  await page.evaluate(() => window.scrollTo(0, 1500));
+  const saved = await panel('later-tab', { tabId: tab.id });
+  assert.equal(saved.ok, true);
+  await waitFor(() => page.isClosed(), { what: 'the original article to close' });
+  assert.equal((await panel('open-later', { id: saved.id })).ok, true);
+  const reopened = await findPage(url);
+  await waitFor(() => reopened.evaluate(() => window.scrollY > 1000), { what: 'the saved reading position' });
+  assert.equal((await repo('later')).some((item) => item.id === saved.id), false);
+  await reopened.close();
+});
+
+test('a late restore message cannot scroll a different article in the same tab', async () => {
+  const url = `${base}/article/34`;
+  const page = await openPage(url);
+  const [tab] = await tabsFor(url);
+  await page.evaluate(() => history.pushState({}, '', '/article/35'));
+  await sw((id, url) => chrome.tabs.sendMessage(id, { type: 'ebb:restore', url, freeze: { scrollY: 1300 } }), tab.id, url);
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
+  await page.close();
+});
+
+test('the Library pages newest first and starts a fresh search after Show more', async () => {
+  await sw(async () => {
+    const now = Date.now();
+    const library = Array.from({ length: 65 }, (_, i) => ({
+      id: `paging-${i}`, url: `https://reading.test/book/${i}`, title: `Reading sample ${i}`, archivedAt: now + i,
+    }));
+    await globalThis.ebb.engine.dispatch('onMessage', { type: 'panel:import', data: { app: 'ebb', library } });
+  });
+  const page = await openPage(`chrome-extension://${extensionId}/sidepanel/index.html`);
+  await page.click('.tabs [data-view="library"]');
+  await page.waitForSelector('#library-list .more');
+  const titles = () => page.$$eval('#library-list .row-title', (rows) => rows.map((row) => row.textContent));
+  const expected = Array.from({ length: 65 }, (_, i) => `Reading sample ${64 - i}`);
+  assert.deepEqual(await titles(), expected.slice(0, 60));
+  await page.click('#library-list .more');
+  await waitFor(async () => (await titles()).length >= 65, { what: 'the next Library page' });
+  assert.deepEqual((await titles()).slice(0, 65), expected);
+  await page.type('#library-q', 'sample 64');
+  await waitFor(async () => (await titles()).length === 1, { what: 'the filtered Library' });
+  assert.deepEqual(await titles(), ['Reading sample 64']);
+  await page.close();
+});
+
+test('Undo returns two copies of one article to their own windows and scroll positions', async () => {
+  const host = site('copies');
+  const source = await openPage(`${host}/links`);
+  const [list] = await tabsFor(`${host}/links`);
+  const copies = [];
+  for (const [i, scrollY] of [900, 2100].entries()) {
+    const url = `${host}/article/36#section-${i}`;
+    await source.$eval('#l1', (link, url) => { link.href = url; }, url);
+    await source.click('#l1', { button: 'middle' });
+    const page = await findPage(url);
+    await page.waitForSelector('article');
+    const tab = (await tabsFor(`${host}/article/*`)).find((t) => t.url === url);
+    let windowId = tab.windowId;
+    if (i === 1) {
+      windowId = await sw(async (tabId) => {
+        const win = await chrome.windows.create({ tabId });
+        await chrome.tabs.create({ windowId: win.id, url: 'about:blank', active: true });
+        return win.id;
+      }, tab.id);
+    }
+    await page.evaluate((y) => window.scrollTo(0, y), scrollY);
+    copies.push({ url, scrollY, windowId });
+  }
+  const huntId = await sw((id) => globalThis.ebb.engine.state.tabs[id].huntId, list.id);
+  const saved = await panel('tuck-hunt', { huntId });
+  assert.equal(saved.count, 2);
+  assert.equal((await panel('undo', { batchId: saved.batchId })).count, 2);
+  for (const { url, scrollY, windowId } of copies) {
+    const tab = await waitFor(async () => (await tabsFor(`${host}/article/*`)).find((t) => t.url === url && t.discarded),
+      { what: 'the matching background tab to be unloaded' });
+    assert.equal(tab.windowId, windowId);
+    await sw((id) => chrome.tabs.update(id, { active: true }), tab.id);
+    const page = await findPage(url);
+    await waitFor(() => page.evaluate((y) => Math.abs(window.scrollY - y) < 5, scrollY), { what: `scroll position ${scrollY}` });
+  }
 });
 
 test('the service worker logged no errors', () => {
