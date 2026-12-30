@@ -25,7 +25,8 @@ const walk = (dir) =>
   fs
     .readdirSync(dir, { withFileTypes: true })
     .filter((d) => !d.name.startsWith('.'))
-    .sort((a, b) => a.name.localeCompare(b.name))
+    // Keep the ZIP entry order identical across build machines and locales.
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .flatMap((d) => (d.isDirectory() ? walk(path.join(dir, d.name)) : [path.join(dir, d.name)]));
 
 const locals = [];
