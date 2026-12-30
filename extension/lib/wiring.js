@@ -4,7 +4,22 @@
 export const TICK_ALARM = 'ebb-tick';
 
 // tabs.onUpdated fires for every favicon, title and audio change; only these matter to Ebb.
-const RELEVANT_CHANGES = ['url', 'title', 'favIconUrl', 'groupId', 'discarded'];
+const RELEVANT_CHANGES = ['url', 'title', 'groupId', 'discarded'];
+
+/** Refill each slot as soon as it finishes, even if another page is slow or has closed. */
+export async function injectOpenPages(tabIds, inject) {
+  const pending = tabIds.values();
+  async function worker() {
+    for (const id of pending) {
+      try {
+        await inject(id);
+      } catch {
+        // Chrome may have closed, unloaded or restricted this page since the snapshot.
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, tabIds.length) }, worker));
+}
 
 /**
  * @param {import('./engine.js').Engine} engine

@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
+import { largeSession } from './large-session.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const EXTENSION = path.join(ROOT, 'extension');
@@ -360,6 +361,7 @@ test('the side panel renders the current state', async () => {
   });
 
   await page.click('[data-view="ledger"]');
+  await page.waitForSelector('.ledger-sentence');
   const sentence = await page.$eval('.ledger-sentence', (el) => el.textContent);
   assert.match(sentence, /Ebb tidied \d+ tabs? and you brought back \d+/);
 
@@ -547,6 +549,10 @@ test('Undo returns two copies of one article to their own windows and scroll pos
     const page = await findPage(url);
     await waitFor(() => page.evaluate((y) => Math.abs(window.scrollY - y) < 5, scrollY), { what: `scroll position ${scrollY}` });
   }
+});
+
+test('2,500 existing tabs stay searchable without rendering the whole session', async () => {
+  await largeSession(browser, worker, extensionId);
 });
 
 test('the service worker logged no errors', () => {

@@ -358,6 +358,19 @@ summary:focus-visible {
 
 /* ------------------------------------------------------------ hunts & rows */
 
+.pager {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.pager button:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
 .hunt,
 .steady,
 .window {

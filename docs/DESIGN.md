@@ -23,7 +23,7 @@ chrome.* events ──► lib/wiring.js ──► Engine.dispatch(handler) ─�
 ```
 
 - **`lib/engine.js`** holds all behavior. It never touches `chrome.*` directly; it calls *ports*. `lib/chrome-ports.js` implements them on Chrome, and `test/fakes/fake-browser.js` implements them in memory for tests.
-- **Serialized handlers.** The MV3 service worker can be stopped at any moment, so each handler runs through `dispatch()`, a promise queue that loads state on demand, runs one handler at a time and saves afterwards (at most once a second; the worker lives 30 seconds past its last event, so nothing is lost).
+- **Serialized handlers.** `dispatch()` loads state on demand and runs one handler at a time. The service worker coalesces changes into at most one scheduled save per second. An abrupt shutdown before a pending save can lose the latest in-memory changes.
 - **Page state.** Leaving a tab starts a capture outside the queue. Only the latest request for that tab can update its record. Navigation, activation and new draft messages invalidate outstanding requests. Before unloading or closing a loaded tab, the engine asks the page again inside the queue and rechecks the tab in Chrome.
 - **The pure rules** live in small modules with no browser access: `lifetimes.js`, `hunts.js`, `search.js`, `classify.js`, `mission.js`, `later.js`, `ledger.js`, `settings.js`.
 - **Storage.** Live state (tab records, hunts, the clock) is one object in `chrome.storage.local`, saved often, so it is kept small. Everything that grows lives in IndexedDB:
@@ -80,7 +80,7 @@ A committed main-frame navigation updates the tab's hunt (`hunts.js`):
 
 ## Mission accomplished
 
-When a page in a hunt with at least three tabs finishes loading, Ebb waits briefly for late rendering, then asks the page for its title, top headings and whether it shows a reference number. `detectMission()` scores the evidence: a confirmation-like URL scores 2 (a weak "thank you" URL scores 1), a confirmation heading scores 2, and a reference number scores 1. It needs a score of 2 with a known kind, or 3 without. An offer is shown only if at least two *other* tabs in the hunt could be tucked away, and at most once per hunt every six hours. Accepting archives those tabs as one batch, saves a receipt of the confirmation page, and offers Undo.
+The engine keeps a count of tabs per hunt in memory and rebuilds it when the worker loads. When a page in a hunt with at least three tabs finishes loading, Ebb waits briefly for late rendering and asks the page for its title and top headings. A recognized confirmation address or heading identifies the task. A generic "thank you" address and a reference number together still fall below the threshold, so the routine check can skip reading the page body. Before offering to tuck away a task, Ebb checks the address again and verifies at least two other tabs are eligible. It offers at most once per hunt every six hours. Accepting archives those tabs as one batch, saves a receipt of the confirmation page, and offers Undo.
 
 ## The Later lane
 
@@ -117,6 +117,18 @@ The manifest registers the keyword `ebb`. While the user types, `omniboxSuggest(
 ## The ledger
 
 Every action is an event: `rest`, `shelve`, `archive`, `tuck`, `later`, `restore`, `open-later`. *Tidied* counts tabs that left view once: shelved, queued, tucked or archived, but not archived from the Shelf, which was already counted. The regret rate is restores ÷ tidied. A site with at least three restores in 90 days gets ×2 lifetimes at a 20% restore rate and ×3 at 40%. Events are kept for 180 days.
+
+## Large sessions
+
+On installation and updates, the worker sends the content script to existing loaded pages with up to eight requests in flight. It starts with active pages. Chrome injects the script on subsequent page loads. During a restart, the engine reuses the initial tab snapshot for adoption when it detects changed IDs. It rechecks previously resting tabs in groups of eight before unloading them again. Tab activations, draft warnings and panel requests can run between groups.
+
+The Now panel filters the full snapshot by title, address and task name. `lib/tab-page.js` groups matching tabs by window and task and selects a page of up to 60 before computing individual labels and sending rows to the panel. Every refresh still reads Chrome's tab snapshot to keep totals and membership current. Only the Later and Ledger views request their full lists of links and weekly events.
+
+### Measuring performance
+
+- Run `node scripts/bench-session.js 2500` or change the count to 5000. The benchmark reports the median of five runs after warmup. It uses in-memory browser snapshots, one task per tab and no disk writes. The page-work timing covers decisions after pages finish loading.
+- Set `CHROME_PATH` to Chrome for Testing and run `node --test --test-name-pattern="2,500 existing" test/e2e/smoke.test.js`. This uses a real Chrome worker and panel with a simulated snapshot of 500 loaded and 2,000 unloaded tabs. It reports the initial panel response size, number of rows and elements, and elapsed time from panel navigation until rows are observed. It checks paging and search without opening 2,500 live websites.
+- Compare several runs on the same machine. The tests enforce work limits and correct results. Timings depend on the machine, and exclude Chrome's own session restore and site loading costs.
 
 ## Testing
 

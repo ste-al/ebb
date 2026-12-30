@@ -28,7 +28,20 @@
     </nav>
 
     <main>
-      <section id="view-now" data-view="now" role="tabpanel"></section>
+      <section id="view-now" data-view="now" role="tabpanel">
+        <div id="now-tools" hidden>
+          <label class="search">
+            <span class="visually-hidden">Search all open tabs</span>
+            <input type="search" id="now-q" placeholder="Search tabs, addresses and tasks" autocomplete="off" />
+          </label>
+          <div class="pager">
+            <button type="button" class="small-btn ghost" id="now-prev">Previous</button>
+            <span id="now-range" class="muted small" role="status"></span>
+            <button type="button" class="small-btn ghost" id="now-next">Next</button>
+          </div>
+        </div>
+        <div id="now-list"></div>
+      </section>
       <section id="view-later" data-view="later" role="tabpanel" hidden></section>
       <section id="view-library" data-view="library" role="tabpanel" hidden>
         <label class="search">

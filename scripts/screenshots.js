@@ -16,6 +16,7 @@ const CHROME = process.env.CHROME_PATH || '/usr/bin/google-chrome';
 
 /** Runs inside the panel page before its own script: answers its messages with example data. */
 export function installExample() {
+  localStorage.setItem('ebb:view', 'now');
   const MIN = 60 * 1000;
   const now = Date.now();
   let n = 0;
@@ -88,6 +89,8 @@ export function installExample() {
       },
     ],
     later,
+    laterCount: later.length,
+    page: { total: all.length + steady.length, offset: 0, limit: 60, filtered: false, multipleWindows: false },
     libraryCount: 214,
     ledger: {
       week: { rested: 131, shelved: 58, archived: 37, tucked: 11, queued: 14, restored: 4, openedLater: 6, tidied: 86, rate: 4 / 86 },

@@ -70,6 +70,7 @@ A welcome page explains the stages and lets you pick a pace. To update, pull the
 There's nothing you have to do. When you want to look:
 
 - **Now** shows each window's tabs by task, with what happens to each tab next ("unloads in 12m", "Shelf in 3h"). Hover a tab to keep it, shelve it, send it to Later or close it into the Library (each with Undo). Click a task's ✓ to tuck the whole task away.
+  With more than 60 tabs, use **Previous** and **Next** or search across every window by title, address or task name. The totals at the top include every page. Clear the search to use whole-task actions.
 - **Later** holds queued links. Send an open tab here and Ebb also remembers your place in the article or video. If the tab moves to the Library after two weeks, that position goes with it.
 - **Library** is searchable by title, address, task and page text, as is the address bar (<kbd>ebb</kbd> and a space). Click an item to bring it back. Recently closed tabs return with their back/forward history. Each page appears once; closing it again updates its entry.
 - **Ledger** shows the week's numbers, plus the sites Ebb now keeps longer because you bring them back.
@@ -129,6 +130,7 @@ Page snippets and confirmation scans skip text in form fields and rich-text edit
 npm install
 npm test            # unit tests and engine scenarios (Node 20+, no browser needed)
 npm run test:e2e    # the real extension in Chrome for Testing
+node scripts/bench-session.js 2500  # time the engine on a simulated large session
 npm run check       # every file the manifest and pages refer to exists, scripts parse
 npm run pack        # dist/ebb-<version>.zip for the Chrome Web Store
 npm run icons       # redraw the icons (Python 3 + Pillow)

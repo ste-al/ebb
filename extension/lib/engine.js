@@ -9,12 +9,13 @@ import { MIN, HOUR, DAY, hostOf, isWebUrl, normalizeUrl, prettyUrl } from './uti
 import { parseSearch } from './search.js';
 import { classify } from './classify.js';
 import { thresholds, targetStage, nextTransition, protection, STAGE_RANK } from './lifetimes.js';
-import { detectMission, MISSION_WORDS, REFERENCE_RE } from './mission.js';
+import { detectMission, MISSION_WORDS } from './mission.js';
 import { decideLater, isExpired } from './later.js';
 import { summarize, hostMultipliers, ledgerSentence, LEDGER_RETENTION_MS } from './ledger.js';
 import { decideHunt, huntLabel } from './hunts.js';
 import { withDefaults } from './settings.js';
 import { batchTabs, mergePage, searchLibrary } from './library.js';
+import { tabPage } from './tab-page.js';
 
 export const TICK_MINUTES = 1;
 export const ADOPT_MS = 2 * MIN; // after a browser start, restored tabs are matched to their old records
@@ -26,6 +27,7 @@ export const MIN_SHELF_STAY = 60 * MIN; // active time on the Shelf before a tab
 export const REST_RETRY = 30 * MIN; // after a failed unload, wait this much active time before trying again
 export const MAX_MOVES_PER_PASS = 25; // shelve or archive at most this many tabs per pass
 const MAX_RESTS_PER_PASS = 40;
+const RESTORE_CONCURRENCY = 8;
 const CAPTURE_TIMEOUT = 700;
 const SIGNALS_DELAY = 1200; // let confirmation pages finish rendering before reading them
 const OFFER_COOLDOWN = 6 * HOUR;
@@ -99,6 +101,7 @@ export class Engine {
     this.lastBadge = null;
     this.expectedRemovals = new Set();
     this.pendingCaptures = new WeakMap(); // latest outstanding page request for each live record
+    this.huntSizes = new Map(); // transient counts for the page-load path
   }
 
   // ---------------------------------------------------------------- plumbing
@@ -150,8 +153,15 @@ export class Engine {
       const got = (await this.p.storage.get(['ebb:state', 'ebb:settings'])) || {};
       this.settings = withDefaults(got['ebb:settings']);
       this.state = migrate(got['ebb:state']);
+      const loadedTabs = this.state.tabs;
       if (got['ebb:state']?.version === 1) await this.moveSnippetsOut();
       await this.checkSession();
+      // A browser restart replaces the tab map and counts its new records during adoption.
+      // A worker wake-up or extension update keeps the map and needs the index rebuilt.
+      if (this.state.tabs === loadedTabs) {
+        this.huntSizes.clear();
+        for (const rec of Object.values(loadedTabs)) this.countHunt(rec.huntId, 1);
+      }
     })().finally(() => {
       this.loading = null;
     });
@@ -263,9 +273,10 @@ export class Engine {
     const byId = new Map(tabs.map((t) => [t.id, t]));
     const missing = known.filter((r) => {
       const t = byId.get(r.tabId);
-      return !t || normalizeUrl(t.url || t.pendingUrl || '') !== normalizeUrl(r.url);
+      const url = t?.url || t?.pendingUrl || '';
+      return !t || (url !== r.url && normalizeUrl(url) !== normalizeUrl(r.url));
     }).length;
-    if (missing > known.length / 2) await this.startup();
+    if (missing > known.length / 2) await this.startup(tabs);
     else this.reconcile(tabs, { holdMissing: true });
   }
 
@@ -274,18 +285,19 @@ export class Engine {
     const byId = new Map(tabs.map((t) => [t.id, t]));
     for (const [id, rec] of Object.entries(this.state.tabs)) {
       const tab = byId.get(Number(id));
-      if (tab && (!holdMissing || !isWebUrl(rec.url) || normalizeUrl(tab.url || tab.pendingUrl) === normalizeUrl(rec.url))) continue;
+      if (tab && (!holdMissing || !isWebUrl(rec.url) || (tab.url || tab.pendingUrl) === rec.url || normalizeUrl(tab.url || tab.pendingUrl) === normalizeUrl(rec.url))) continue;
       // Most IDs matching can also mean Chrome reused some IDs on a real restart.
       // Keep the unmatched records available until onStartup or the normal limbo timeout.
       if (holdMissing && isWebUrl(rec.url)) (this.state.limbo[normalizeUrl(rec.url)] ||= []).push({ rec, at: this.now() });
-      delete this.state.tabs[id];
+      this.forgetRecord(id);
       delete this.state.pendingRestore[id];
       delete this.state.pendingDiscard[id];
       delete this.state.spawns[id];
     }
     this.state.activeByWindow = {};
+    const canAdopt = Boolean(this.state.startup || Object.keys(this.state.limbo).length);
     for (const t of tabs) {
-      this.ensureRecord(t);
+      this.ensureRecord(t, canAdopt);
       if (t.active) this.state.activeByWindow[t.windowId] = t.id;
     }
     this.touch();
@@ -312,16 +324,35 @@ export class Engine {
 
   // ---------------------------------------------------------------- records & hunts
 
+  countHunt(id, delta) {
+    if (!id) return;
+    const count = (this.huntSizes.get(id) || 0) + delta;
+    if (count > 0) this.huntSizes.set(id, count);
+    else this.huntSizes.delete(id);
+  }
+
+  assignHunt(rec, id) {
+    if (rec.huntId === id) return;
+    this.countHunt(rec.huntId, -1);
+    rec.huntId = id;
+    this.countHunt(id, 1);
+  }
+
+  forgetRecord(id) {
+    this.countHunt(this.state.tabs[id]?.huntId, -1);
+    delete this.state.tabs[id];
+  }
+
   newRecord(tab) {
     const url = tab.url || tab.pendingUrl || '';
     const now = this.now();
-    const shelved = this.shelfGroupIds().has(tab.groupId);
+    const shelved = tab.groupId != null && this.state.shelf[tab.windowId] === tab.groupId;
     return {
       tabId: tab.id,
       windowId: tab.windowId,
       url: isWebUrl(url) ? url : '',
       title: tab.title || '',
-      favIconUrl: tab.favIconUrl || '',
+      favIconUrl: isWebUrl(tab.favIconUrl) ? tab.favIconUrl : '',
       kind: classify(url),
       huntId: null,
       opener: tab.openerTabId ?? null,
@@ -330,7 +361,7 @@ export class Engine {
       lastActiveAt: now,
       lastSearchClock: null,
       visits: tab.active ? 1 : 0,
-      stage: shelved ? 'shelved' : tab.discarded ? 'resting' : 'live',
+      stage: shelved ? 'shelved' : unloaded(tab) ? 'resting' : 'live',
       shelvedClock: shelved ? this.activeMs : null,
       keep: null,
       keepUntil: 0,
@@ -344,17 +375,20 @@ export class Engine {
   }
 
   /** The record for a tab, created (or adopted from a previous session) when missing. */
-  ensureRecord(tab) {
+  ensureRecord(tab, canAdopt = true) {
     let rec = this.state.tabs[tab.id];
     if (!rec) {
-      rec = this.adopt(tab) || this.newRecord(tab);
+      rec = (canAdopt && this.adopt(tab)) || this.newRecord(tab);
       this.state.tabs[tab.id] = rec;
+      this.countHunt(rec.huntId, 1);
       this.touch();
     }
     if (tab.windowId != null) rec.windowId = tab.windowId;
     this.updateAddress(rec, tab.url || tab.pendingUrl);
     if (tab.title) rec.title = tab.title;
-    if (tab.favIconUrl) rec.favIconUrl = tab.favIconUrl;
+    // The panel uses Chrome's favicon service. Never copy a data URI into every state save.
+    if (tab.favIconUrl) rec.favIconUrl = isWebUrl(tab.favIconUrl) ? tab.favIconUrl : '';
+    else if (rec.favIconUrl && !isWebUrl(rec.favIconUrl)) rec.favIconUrl = '';
     return rec;
   }
 
@@ -365,6 +399,7 @@ export class Engine {
     if (next === rec.url) return;
     if (normalizeUrl(next) !== normalizeUrl(rec.url)) {
       delete this.state.spawns[rec.tabId];
+      delete rec.wasStage;
       this.pendingCaptures.delete(rec);
       rec.freeze = null;
       rec.excerptUrl = '';
@@ -378,9 +413,11 @@ export class Engine {
 
   /** Match a tab to a record from the previous session or from a just-closed window. */
   adopt(tab) {
-    const key = normalizeUrl(tab.url || tab.pendingUrl || '');
-    if (!isWebUrl(key)) return null;
+    const url = tab.url || tab.pendingUrl || '';
+    if (!isWebUrl(url)) return null;
     const startup = this.state.startup;
+    // Both maps already use normalized keys. Most restored URLs match them verbatim.
+    const key = startup?.prev[url] || this.state.limbo[url] ? url : normalizeUrl(url);
     let old = null;
     if (startup && this.now() < startup.adoptUntil && startup.prev[key]?.length) {
       old = startup.prev[key].shift();
@@ -392,7 +429,8 @@ export class Engine {
       if (!this.state.limbo[key].length) delete this.state.limbo[key];
     }
     if (!old) return null;
-    const stage = this.shelfGroupIds().has(tab.groupId) ? 'shelved' : tab.discarded ? 'resting' : 'live';
+    const shelved = tab.groupId != null && this.state.shelf[tab.windowId] === tab.groupId;
+    const stage = shelved ? 'shelved' : unloaded(tab) ? 'resting' : 'live';
     return { ...old, tabId: tab.id, windowId: tab.windowId, stage, wasStage: old.stage, fresh: false, adopted: true, keepHuntOnce: true };
   }
 
@@ -401,7 +439,9 @@ export class Engine {
     if (!rec.fresh) return rec;
     const adopted = this.adopt(tab);
     if (!adopted) return rec;
+    this.countHunt(rec.huntId, -1);
     this.state.tabs[tab.id] = adopted;
+    this.countHunt(adopted.huntId, 1);
     this.touch();
     return adopted;
   }
@@ -494,6 +534,7 @@ export class Engine {
   async install(reason) {
     if (reason === 'install') {
       this.state = emptyState();
+      this.huntSizes.clear();
       this.settings = withDefaults({});
     }
     this.state.clock.lastTickAt = this.now();
@@ -502,11 +543,16 @@ export class Engine {
     await this.discoverShelves(tabs);
     this.reconcile(tabs);
     if (!this.state.startup) for (const t of tabs) this.state.tabs[t.id].fresh = false;
-    return { webTabIds: tabs.filter((t) => isWebUrl(t.url) && !t.discarded).map((t) => t.id) };
+    const active = [];
+    const background = [];
+    for (const tab of tabs) {
+      if (isWebUrl(tab.url) && !unloaded(tab)) (tab.active ? active : background).push(tab.id);
+    }
+    return { webTabIds: active.concat(background) };
   }
 
   /** Browser start: tab ids changed, so keep the old records by URL and adopt restored tabs. */
-  async startup() {
+  async startup(existingTabs) {
     const now = this.now();
     const sessionId = await this.p.session?.get();
     const previous = this.state.startup;
@@ -534,15 +580,40 @@ export class Engine {
       startup: { at: now, adoptUntil: now + ADOPT_MS, prev, adoptedHunts: {}, batchId: this.p.id('batch'), dismissed: false },
     });
     this.state.clock = { ...this.state.clock, lastTickAt: now, focused: true, idle: 'active' };
-    const tabs = await this.p.tabs.query({ windowType: 'normal' });
+    this.huntSizes.clear();
+    const tabs = existingTabs ?? await this.p.tabs.query({ windowType: 'normal' });
     await this.discoverShelves(tabs);
+    const pending = [];
     for (const t of tabs) {
       const rec = this.ensureRecord(t);
       if (t.active) this.state.activeByWindow[t.windowId] = t.id;
-      await this.settleAdopted(t, rec);
+      if ((rec.wasStage === 'resting' || rec.wasStage === 'shelved') && !unloaded(t) && !protection(t, rec, this.ctx())) {
+        pending.push(rec);
+      } else {
+        delete rec.wasStage;
+      }
     }
     this.buildResume(this.state.startup);
     this.touch();
+    // Let activation, draft and panel events run between groups of browser calls.
+    if (pending.length) this.spawn(async () => {
+      for (let i = 0; i < pending.length; i += RESTORE_CONCURRENCY) {
+        await this.dispatch('settleRestoredTabs', pending.slice(i, i + RESTORE_CONCURRENCY));
+      }
+    });
+  }
+
+  async settleRestoredTabs(records) {
+    await Promise.all(records.map(async (rec) => {
+      if (!rec.wasStage || this.state.tabs[rec.tabId] !== rec) return;
+      const current = await this.p.tabs.get(rec.tabId);
+      if (!current || (current.pendingUrl || current.url) !== rec.url) {
+        delete rec.wasStage;
+        this.touch();
+        return;
+      }
+      await this.settleAdopted(current, rec);
+    }));
   }
 
   /** After the adoption window: tabs that did not come back go to the Library. */
@@ -635,10 +706,18 @@ export class Engine {
 
     for (let tab of tabs) {
       const rec = this.ensureRecord(tab);
-      if (rec.stage === 'shelved' && !shelfIds.has(tab.groupId)) rec.stage = tab.discarded ? 'resting' : 'live';
+      if (rec.stage === 'shelved' && !shelfIds.has(tab.groupId)) rec.stage = unloaded(tab) ? 'resting' : 'live';
       if (tab.active) {
         // Still in view in its window: its idle time starts when you leave it.
         rec.lastActiveClock = this.activeMs;
+        continue;
+      }
+      if (unloaded(tab) && (!boundary || moves === 0)) {
+        // A lazy tab already meets the only target available in this pass.
+        if (rec.stage === 'live') {
+          rec.stage = 'resting';
+          this.touch();
+        }
         continue;
       }
       if (protection(tab, rec, ctx)) continue;
@@ -670,15 +749,18 @@ export class Engine {
         if (await this.archiveTab(tab, rec, { reason: 'idle' })) moves -= 1;
       }
     }
-    if (boundary && moves > 0) await this.applyBudget(moves, rests);
+    if (boundary && moves > 0) {
+      const unchanged = moves === MAX_MOVES_PER_PASS && rests === MAX_RESTS_PER_PASS;
+      await this.applyBudget(moves, rests, unchanged ? tabs : null);
+    }
   }
 
   /** Soft budget: when a window shows more tabs than the budget, shelve the longest-idle ones. */
-  async applyBudget(maxMoves, rests = MAX_RESTS_PER_PASS) {
+  async applyBudget(maxMoves, rests = MAX_RESTS_PER_PASS, existingTabs) {
     const limit = this.settings.budget;
     if (!limit || !this.settings.useShelf || maxMoves <= 0) return;
     if (this.activeMs - this.state.installedClock < INSTALL_GRACE) return;
-    const tabs = await this.p.tabs.query({ windowType: 'normal' });
+    const tabs = existingTabs ?? await this.p.tabs.query({ windowType: 'normal' });
     const ctx = this.ctx();
     const shelfIds = this.shelfGroupIds();
     const byWindow = new Map();
@@ -692,10 +774,7 @@ export class Engine {
       if (excess <= 0) continue;
       const candidates = visible
         .map((t) => ({ t, rec: this.ensureRecord(t) }))
-        .filter(({ t, rec }) => {
-          if (protection(t, rec, ctx) || this.heldByGroup(t, shelfIds)) return false;
-          return this.activeMs - rec.lastActiveClock >= BUDGET_MIN_IDLE;
-        })
+        .filter(({ t, rec }) => this.activeMs - rec.lastActiveClock >= BUDGET_MIN_IDLE && !protection(t, rec, ctx))
         .sort((a, b) => a.rec.lastActiveClock - b.rec.lastActiveClock);
       for (const { t, rec } of candidates) {
         if (excess <= 0 || maxMoves <= 0) break;
@@ -818,7 +897,7 @@ export class Engine {
     }
     const current = await this.actionTab(tab, rec, { move: true, individual });
     if (!current || current.active) return false;
-    const groupId = await this.addToShelf(current.windowId, current.id);
+    const groupId = await this.addToShelf(current.windowId, current.id, individual);
     if (groupId == null) return false;
     rec.stage = 'shelved';
     rec.shelvedAt = this.now();
@@ -829,7 +908,7 @@ export class Engine {
     return true;
   }
 
-  async addToShelf(windowId, tabId) {
+  async addToShelf(windowId, tabId, updateCount) {
     let groupId = this.state.shelf[windowId];
     if (groupId != null) {
       const g = await this.p.groups.get(groupId);
@@ -843,8 +922,11 @@ export class Engine {
         await this.p.groups.move(groupId, { index: -1 });
       } else {
         await this.p.tabs.group({ tabIds: [tabId], groupId });
-        const count = (await this.p.tabs.query({ groupId })).length;
-        await this.p.groups.update(groupId, { title: `${SHELF_TITLE} · ${count}`, collapsed: true });
+        // A batch updates its title once at the end, regardless of the number of moves.
+        if (updateCount) {
+          const count = (await this.p.tabs.query({ groupId })).length;
+          await this.p.groups.update(groupId, { title: `${SHELF_TITLE} · ${count}`, collapsed: true });
+        }
       }
     } catch {
       return null;
@@ -924,7 +1006,7 @@ export class Engine {
       this.expectedRemovals.delete(tab.id);
       return false;
     }
-    delete this.state.tabs[tab.id];
+    this.forgetRecord(tab.id);
     delete this.state.pendingRestore[tab.id];
     delete this.state.pendingDiscard[tab.id];
     this.touch();
@@ -1119,8 +1201,8 @@ export class Engine {
     if (item.excerpt && this.settings.captureText) {
       await this.p.repo.put('snapshots', { id: normalizeUrl(item.url), url: item.url, excerpt: item.excerpt, description: item.description || '', at: this.now() });
     }
+    this.assignHunt(rec, item.huntId || rec.huntId);
     Object.assign(rec, {
-      huntId: item.huntId || rec.huntId,
       title: rec.title || item.title,
       freeze: item.freeze,
       excerptUrl: item.excerpt ? item.url : '',
@@ -1219,7 +1301,7 @@ export class Engine {
     if (tab.openerTabId != null) {
       rec.opener = tab.openerTabId;
       const src = this.state.tabs[tab.openerTabId];
-      if (src?.huntId && !rec.huntId) rec.huntId = src.huntId;
+      if (src?.huntId && !rec.huntId) this.assignHunt(rec, src.huntId);
     }
     this.touch();
   }
@@ -1239,6 +1321,7 @@ export class Engine {
     if (!tab) return;
     const rec = this.ensureRecord(tab);
     this.pendingCaptures.delete(rec);
+    delete rec.wasStage; // A user opened this tab while startup was settling the rest.
     if (rec.stage === 'shelved' && this.shelfGroupIds().has(tab.groupId)) {
       await this.restoreFromShelf(tabId, { activate: false });
       return;
@@ -1272,7 +1355,6 @@ export class Engine {
       }
     }
     if (change.title) rec.title = change.title;
-    if (change.favIconUrl) rec.favIconUrl = change.favIconUrl;
     if (change.discarded === true && rec.stage === 'live') rec.stage = 'resting';
     if ('groupId' in change) await this.onGroupChange(tab, rec, change.groupId);
     if (this.state.pendingDiscard[tabId]) await this.discardPending(tab);
@@ -1297,21 +1379,24 @@ export class Engine {
 
   /** In the queue: what to do now that a page has loaded. */
   async takePageWork(tabId) {
-    const tab = await this.p.tabs.get(tabId);
-    if (!tab || tab.discarded || !isWebUrl(tab.url)) return null; // pending work waits for the real load
-    const rec = this.ensureRecord(tab);
-    const pending = this.state.pendingRestore[tabId] || null;
-    if (pending) delete this.state.pendingRestore[tabId];
-    const freeze = pending && normalizeUrl(pending.url) === normalizeUrl(tab.url) ? pending.freeze : null;
-    let signals = false;
-    if (this.settings.mission && !this.settings.paused && rec.huntId && rec.signalsUrl !== tab.url) {
-      // An offer needs at least two other tabs in the hunt, so skip small hunts entirely.
-      const size = Object.values(this.state.tabs).filter((r) => r.huntId === rec.huntId).length;
-      if (size >= 3) {
-        rec.signalsUrl = tab.url;
-        signals = true;
-      }
+    const known = this.state.tabs[tabId];
+    const pending = this.state.pendingRestore[tabId];
+    const checkMission = this.settings.mission && !this.settings.paused && known?.huntId &&
+      this.huntSizes.get(known.huntId) >= 3 && known.signalsUrl !== known.url && isWebUrl(known.url);
+    if (!pending) {
+      if (!checkMission) return null;
+      // The load event already supplied the address. Recheck Chrome only for actual offers.
+      known.signalsUrl = known.url;
+      this.touch();
+      return { url: known.url, freeze: null, signals: true };
     }
+    const tab = await this.p.tabs.get(tabId);
+    if (!tab || unloaded(tab) || !isWebUrl(tab.url)) return null; // pending work waits for the real load
+    const rec = this.ensureRecord(tab);
+    delete this.state.pendingRestore[tabId];
+    const freeze = normalizeUrl(pending.url) === normalizeUrl(tab.url) ? pending.freeze : null;
+    const signals = Boolean(checkMission && rec.signalsUrl !== tab.url);
+    if (signals) rec.signalsUrl = tab.url;
     this.touch();
     return { url: tab.url, freeze, signals };
   }
@@ -1326,11 +1411,9 @@ export class Engine {
     if (work.freeze) await this.p.tabs.sendMessage(tabId, { type: 'ebb:restore', url: work.url, freeze: work.freeze }, 1500);
     if (!work.signals) return;
     await (this.p.sleep ? this.p.sleep(SIGNALS_DELAY) : new Promise((r) => setTimeout(r, SIGNALS_DELAY)));
-    const signals = await this.p.tabs.sendMessage(
-      tabId,
-      { type: 'ebb:signals', reference: REFERENCE_RE.source, flags: REFERENCE_RE.flags },
-      1500,
-    );
+    // A reference number alone cannot turn a weak URL into a confirmation. With the
+    // current rules, title and headings suffice without walking the page body.
+    const signals = await this.p.tabs.sendMessage(tabId, { type: 'ebb:signals', url: work.url }, 1500);
     if (!signals) return;
     const toast = await this.dispatch('onPageSignals', tabId, signals, work.url);
     if (toast) await this.p.tabs.sendMessage(tabId, { type: 'ebb:toast', url: work.url, toast }, 1500);
@@ -1338,19 +1421,20 @@ export class Engine {
 
   async onPageSignals(tabId, raw, url) {
     if (!raw || typeof raw !== 'object' || !this.settings.mission || this.settings.paused) return null;
-    const tab = await this.p.tabs.get(tabId);
-    if (!tab || !isWebUrl(tab.url) || tab.url !== url) return null;
-    const rec = this.ensureRecord(tab);
-    const hunt = rec.huntId && this.state.hunts[rec.huntId];
-    if (!hunt || (hunt.offeredAt && this.now() - hunt.offeredAt < OFFER_COOLDOWN)) return null;
+    if (!isWebUrl(url) || this.state.tabs[tabId]?.url !== url) return null;
     const signals = {
-      url: tab.url,
+      url,
       title: typeof raw.title === 'string' ? raw.title.slice(0, 300) : '',
       headings: Array.isArray(raw.headings) ? raw.headings.slice(0, 12).map((h) => String(h).slice(0, 300)) : [],
       hasReference: raw.hasReference === true,
     };
     const mission = detectMission(signals);
     if (!mission) return null;
+    const tab = await this.p.tabs.get(tabId);
+    if (!tab || tab.url !== url || (tab.pendingUrl && tab.pendingUrl !== url)) return null;
+    const rec = this.ensureRecord(tab);
+    const hunt = rec.huntId && this.state.hunts[rec.huntId];
+    if (!hunt || (hunt.offeredAt && this.now() - hunt.offeredAt < OFFER_COOLDOWN)) return null;
     const others = (await this.huntTabs(hunt.id)).filter(({ tab: t }) => t.id !== tab.id);
     if (others.length < 2) return null;
     hunt.offeredAt = this.now();
@@ -1381,12 +1465,12 @@ export class Engine {
     delete this.state.pendingDiscard[tabId];
     delete this.state.spawns[tabId];
     if (this.expectedRemovals.delete(tabId)) {
-      delete this.state.tabs[tabId];
+      this.forgetRecord(tabId);
       this.touch();
       return;
     }
     const rec = this.state.tabs[tabId];
-    delete this.state.tabs[tabId];
+    this.forgetRecord(tabId);
     if (windowId != null && this.state.activeByWindow[windowId] === tabId) delete this.state.activeByWindow[windowId];
     if (rec && !isWindowClosing && rec.stage === 'shelved' && isWebUrl(rec.url)) {
       // Closed from the Shelf (perhaps the whole group at once): keep it in the Library.
@@ -1468,7 +1552,7 @@ export class Engine {
     const refining = Boolean(search && rec.lastSearchClock != null && this.activeMs - rec.lastSearchClock < 10 * MIN);
     const decision = decideHunt({ current, url, transition: transitionType, search, refining });
     if (decision.action === 'new') {
-      rec.huntId = this.createHunt(decision.hunt).id;
+      this.assignHunt(rec, this.createHunt(decision.hunt).id);
     } else if (decision.addQuery && current && !current.queries.includes(decision.addQuery)) {
       current.queries = [...current.queries, decision.addQuery].slice(-10);
     }
@@ -1485,7 +1569,7 @@ export class Engine {
     const rec = this.ensureRecord(tab);
     const src = this.state.tabs[sourceTabId];
     rec.opener = sourceTabId;
-    if (src?.huntId && !rec.huntId) rec.huntId = src.huntId;
+    if (src?.huntId && !rec.huntId) this.assignHunt(rec, src.huntId);
     this.touch();
     if (tab.active || this.settings.paused || !isWebUrl(url) || !src || !isWebUrl(src.url)) return;
     const s = this.settings;
@@ -1542,7 +1626,7 @@ export class Engine {
       if (!tab) return null;
       const rec = this.ensureRecord(tab);
       if (item.source?.huntId && this.state.hunts[item.source.huntId]) {
-        rec.huntId = item.source.huntId;
+        this.assignHunt(rec, item.source.huntId);
         rec.keepHuntOnce = true;
       }
       if (item.freeze) {
@@ -1688,6 +1772,7 @@ export class Engine {
       if (protection(tab, rec, ctx) || this.heldByGroup(tab, shelfIds)) continue;
       if (await this.shelve(tab, rec, 'manual')) count += 1;
     }
+    if (count) await this.maintainShelves();
     return count;
   }
 
@@ -1814,8 +1899,9 @@ export class Engine {
     for (const [windowKey, groupId] of Object.entries(this.state.shelf)) {
       const windowId = Number(windowKey);
       const group = await this.p.groups.get(groupId);
-      const inGroup = group ? await this.p.tabs.query({ groupId }) : [];
-      if (!group || !inGroup.length) {
+      const all = group?.windowId === windowId ? await this.p.tabs.query({ windowId }) : [];
+      const inGroup = all.filter((t) => t.groupId === groupId);
+      if (!inGroup.length) {
         delete this.state.shelf[windowKey];
         this.touch();
         continue;
@@ -1827,9 +1913,7 @@ export class Engine {
       if (!group.collapsed && !anyActive) props.collapsed = true;
       if (Object.keys(props).length) await this.p.groups.update(groupId, props);
       if (anyActive) continue;
-      const all = await this.p.tabs.query({ windowId });
-      const last = Math.max(...all.map((t) => t.index));
-      if (Math.max(...inGroup.map((t) => t.index)) < last) await this.p.groups.move(groupId, { index: -1 });
+      if (!inGroup.some((t) => t.index === all.length - 1)) await this.p.groups.move(groupId, { index: -1 });
     }
   }
 
@@ -1848,17 +1932,16 @@ export class Engine {
     this.state.hostMultAt = 0;
     await this.refreshHostMult();
     await this.p.repo.deleteBefore('ledger', 'at', now - LEDGER_RETENTION_MS);
-    const inUse = new Set(
-      [
-        ...Object.values(this.state.tabs),
-        ...Object.values(this.state.limbo).flat().map((entry) => entry.rec),
-        ...Object.values(this.state.startup?.prev || {}).flat(),
-      ].map((rec) => normalizeUrl(rec.url)),
-    );
-    for (const snap of await this.p.repo.getAll('snapshots')) {
-      if (!inUse.has(snap.id) && now - snap.at > DAY) await this.p.repo.delete('snapshots', snap.id);
+    const retained = [
+      ...Object.values(this.state.limbo).flat().map((entry) => entry.rec),
+      ...Object.values(this.state.startup?.prev || {}).flat(),
+    ];
+    const old = (await this.p.repo.getAll('snapshots')).filter((snap) => now - snap.at > DAY);
+    if (old.length) {
+      const inUse = new Set([...Object.values(this.state.tabs), ...retained].map((rec) => normalizeUrl(rec.url)));
+      for (const snap of old) if (!inUse.has(snap.id)) await this.p.repo.delete('snapshots', snap.id);
     }
-    const live = new Set(Object.values(this.state.tabs).map((r) => r.huntId));
+    const live = new Set([...this.huntSizes.keys(), ...retained.map((rec) => rec.huntId)]);
     for (const [id, hunt] of Object.entries(this.state.hunts)) {
       if (!live.has(id) && now - hunt.lastActiveAt > 30 * DAY) delete this.state.hunts[id];
     }
@@ -2085,99 +2168,58 @@ export class Engine {
 
   // ---------------------------------------------------------------- views
 
-  async viewModel({ windowId } = {}) {
+  async viewModel({ windowId, view, offset, q } = {}) {
     const now = this.now();
     const tabs = await this.p.tabs.query({ windowType: 'normal' });
-    const focused = windowId != null ? { id: windowId } : await this.p.windows.getLastFocused();
     const shelfIds = this.shelfGroupIds();
-    const ctx = this.ctx({ paused: false });
-    const windows = new Map();
     const totals = { live: 0, resting: 0, shelved: 0 };
-
+    // A caller without a view requests the complete model (including older panels).
+    const rows = !view || view === 'now' ? [] : null;
     for (const tab of tabs) {
       const rec = this.ensureRecord(tab);
-      const why = tab.active ? null : protection(tab, rec, ctx);
-      const age = Math.max(0, this.activeMs - rec.lastActiveClock);
-      let stage = rec.stage;
-      if (shelfIds.has(tab.groupId)) stage = 'shelved';
-      else if (stage === 'shelved') stage = unloaded(tab) ? 'resting' : 'live';
-      else if (unloaded(tab)) stage = 'resting';
-      totals[stage] = (totals[stage] || 0) + 1;
-      const url = tab.url || rec.url;
-      const view = {
-        tabId: tab.id,
-        windowId: tab.windowId,
-        index: tab.index,
-        title: tab.title || rec.title || prettyUrl(url),
-        url,
-        host: hostOf(url),
-        stage,
-        active: tab.active,
-        pinned: tab.pinned,
-        grouped: this.heldByGroup(tab, shelfIds),
-        protected: why,
-        keep: rec.keep,
-        keepUntil: rec.keepUntil,
-        visits: rec.visits,
-        next: tab.active || why ? null : nextTransition(stage, age, this.thresholdsFor(rec)),
-      };
-      if (!windows.has(tab.windowId)) windows.set(tab.windowId, { windowId: tab.windowId, hunts: new Map(), steady: [] });
-      const w = windows.get(tab.windowId);
-      if (tab.pinned || rec.kind === 'app' || rec.keep === 'always' || !isWebUrl(url)) {
-        w.steady.push(view);
-        continue;
-      }
-      const hunt = rec.huntId ? this.state.hunts[rec.huntId] : null;
-      const key = hunt ? hunt.id : '_loose';
-      if (!w.hunts.has(key)) {
-        w.hunts.set(key, {
-          id: hunt ? hunt.id : null,
-          name: hunt ? huntLabel(hunt) : 'Loose tabs',
-          origin: hunt?.origin || 'loose',
-          lastActiveAt: hunt?.lastActiveAt || 0,
-          tabs: [],
-        });
-      }
-      w.hunts.get(key).tabs.push(view);
+      const stage = shelfIds.has(tab.groupId) ? 'shelved' : unloaded(tab) || rec.stage === 'resting' ? 'resting' : 'live';
+      totals[stage]++;
+      if (rows) rows.push({ tab, rec, stage });
     }
 
-    const windowList = [...windows.values()]
-      .map((w) => ({
-        windowId: w.windowId,
-        current: w.windowId === focused?.id,
-        steady: w.steady.sort((a, b) => a.index - b.index),
-        hunts: [...w.hunts.values()]
-          .map((h) => ({
-            ...h,
-            tabs: h.tabs.sort((a, b) => a.index - b.index),
-            counts: {
-              live: h.tabs.filter((t) => t.stage === 'live').length,
-              resting: h.tabs.filter((t) => t.stage === 'resting').length,
-              shelved: h.tabs.filter((t) => t.stage === 'shelved').length,
-            },
-            lastActiveAt: h.tabs.some((t) => t.active) ? now : h.lastActiveAt,
-          }))
-          .sort((a, b) => b.lastActiveAt - a.lastActiveAt),
-      }))
-      .sort((a, b) => Number(b.current) - Number(a.current));
-
-    const later = (await this.p.repo.getAll('later')).filter((i) => !i.openedAt).sort((a, b) => b.savedAt - a.savedAt);
-    const since = now - 7 * DAY;
-    const week = summarize(await this.p.repo.getAllSince('ledger', 'at', since), { since });
     const batch = this.state.lastBatch;
-
-    return {
+    const result = {
       now,
       activeMinutes: Math.round(this.activeMs / MIN),
       settings: this.settings,
       totals,
-      windows: windowList,
-      later,
+      laterCount: this.state.counts.later,
       libraryCount: await this.p.repo.count('library'),
-      ledger: { week, sentence: ledgerSentence(week), hostMult: this.state.hostMult },
       resume: this.state.resume,
       lastBatch: batch && now - batch.at < BATCH_VISIBLE_MS ? batch : null,
     };
+    if (rows) {
+      const focused = windowId ?? (await this.p.windows.getLastFocused())?.id;
+      const ctx = this.ctx({ paused: false });
+      const page = tabPage(rows, this.state.hunts, { windowId: focused, q, offset, paged: !!view }, ({ tab, rec, stage }) => {
+        const why = tab.active ? null : protection(tab, rec, ctx);
+        const age = Math.max(0, this.activeMs - rec.lastActiveClock);
+        const url = tab.url || rec.url;
+        return {
+          tabId: tab.id, windowId: tab.windowId, index: tab.index,
+          title: tab.title || rec.title || prettyUrl(url), url, host: hostOf(url), stage,
+          active: tab.active, pinned: tab.pinned, grouped: this.heldByGroup(tab, shelfIds),
+          protected: why, keep: rec.keep, keepUntil: rec.keepUntil, visits: rec.visits,
+          next: tab.active || why ? null : nextTransition(stage, age, this.thresholdsFor(rec)),
+        };
+      });
+      Object.assign(result, page);
+    }
+    if (!view || view === 'later') {
+      result.later = (await this.p.repo.getAll('later')).filter((i) => !i.openedAt).sort((a, b) => b.savedAt - a.savedAt);
+      result.laterCount = result.later.length;
+    }
+    if (!view || view === 'ledger') {
+      const since = now - 7 * DAY;
+      const week = summarize(await this.p.repo.getAllSince('ledger', 'at', since), { since });
+      result.ledger = { week, sentence: ledgerSentence(week), hostMult: this.state.hostMult };
+    }
+    return result;
   }
 
   library(query) {
