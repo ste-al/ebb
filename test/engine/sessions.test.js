@@ -85,6 +85,29 @@ test('a second browser launch during adoption matches both generations of tabs t
   assert.equal(t3.state.startup, null, 'a late startup event from this session does not reopen recovery');
 });
 
+test('Resume retries failed pages within the selected startup task only', async () => {
+  const t = await setup({ settings: { laterMode: 'off' } });
+  const source = await t.open('https://example.com/source');
+  const huntId = t.rec(source).huntId;
+  await t.background(source, 'https://example.com/1');
+  await t.background(source, 'https://example.com/2');
+  const browser = nextSession(t.browser, { restore: [{ url: t.tab(source).url, active: true }] });
+  const resumed = await connect(browser);
+  await resumed.engine.dispatch('startup');
+  await resumed.use(3);
+  const { batchId } = resumed.state.resume;
+  const create = resumed.engine.p.tabs.create;
+  resumed.engine.p.tabs.create = async (props) => props.url.endsWith('/1') ? null : create(props);
+  assert.equal((await resumed.act('reopen-hunt', { batchId: 'stale', huntId })).count, 0);
+  assert.deepEqual(await resumed.act('reopen-hunt', { batchId, huntId }), { count: 1, remaining: 1 });
+  assert.equal(resumed.state.resume.hunts[0].closed, 1);
+  assert.equal(browser.allViews().find((tab) => tab.active).url, 'https://example.com/2');
+  resumed.engine.p.tabs.create = create;
+  assert.deepEqual(await resumed.act('reopen-hunt', { batchId, huntId }), { count: 1, remaining: 0 });
+  assert.equal(resumed.state.resume, null);
+  assert.equal(browser.allViews().length, 3);
+});
+
 test('reused tab IDs leave missing pages available to the browser startup event', async () => {
   const t1 = await setup();
   const urls = ['kept', 'reused', 'missing'].map((name) => `https://example.com/${name}`);

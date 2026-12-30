@@ -70,10 +70,12 @@ A welcome page explains the stages and lets you pick a pace. To update, pull the
 There's nothing you have to do. When you want to look:
 
 - **Now** shows each window's tabs by task, with what happens to each tab next ("unloads in 12m", "Shelf in 3h"). Hover a tab to keep it, shelve it, send it to Later or close it into the Library (each with Undo). Click a task's ✓ to tuck the whole task away.
-- **Later** holds queued links. Click one to open it.
+- **Later** holds queued links. Send an open tab here and Ebb also remembers your place in the article or video. If the tab moves to the Library after two weeks, that position goes with it.
 - **Library** is searchable by title, address, task and page text, as is the address bar (<kbd>ebb</kbd> and a space). Click an item to bring it back. Recently closed tabs return with their back/forward history. Each page appears once; closing it again updates its entry.
 - **Ledger** shows the week's numbers, plus the sites Ebb now keeps longer because you bring them back.
 - **Settings** has the pace, the visible-tab budget, the Later lane, privacy options, a *Fresh start* (move everything unprotected to the Library as one undoable batch) and export/import.
+
+Undo after *Fresh start* or tucking away a task brings back separate copies of the same page, each with its own reading position. Ebb uses the original windows when they're still open in the same browser session. If Chrome can't reopen every tab, try Undo again to bring back just the ones that remain.
 
 | Shortcut | What it does |
 | --- | --- |

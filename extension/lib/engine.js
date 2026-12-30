@@ -14,6 +14,7 @@ import { decideLater, isExpired } from './later.js';
 import { summarize, hostMultipliers, ledgerSentence, LEDGER_RETENTION_MS } from './ledger.js';
 import { decideHunt, huntLabel } from './hunts.js';
 import { withDefaults } from './settings.js';
+import { batchTabs, mergePage, searchLibrary } from './library.js';
 
 export const TICK_MINUTES = 1;
 export const ADOPT_MS = 2 * MIN; // after a browser start, restored tabs are matched to their old records
@@ -45,7 +46,7 @@ export function emptyState() {
     activeByWindow: {}, // windowId -> active tabId
     spawns: {}, // source tabId -> times it opened background tabs (Later lane guard)
     pendingRestore: {}, // tabId -> { freeze, url }: scroll/media state to apply when that page loads
-    pendingDiscard: {}, // tabId -> true: unload as soon as the page has its URL (undo of a batch)
+    pendingDiscard: {}, // tabId -> target URL for an unloaded batch restore (formerly true)
     limbo: {}, // normalized URL -> [{ rec, at }] from windows that were closed
     startupSession: null, // browser session whose startup event has already been handled
     startup: null,
@@ -97,6 +98,7 @@ export class Engine {
     this.introducing = false;
     this.lastBadge = null;
     this.expectedRemovals = new Set();
+    this.pendingCaptures = new WeakMap(); // latest outstanding page request for each live record
   }
 
   // ---------------------------------------------------------------- plumbing
@@ -350,14 +352,28 @@ export class Engine {
       this.touch();
     }
     if (tab.windowId != null) rec.windowId = tab.windowId;
-    const url = tab.url || tab.pendingUrl;
-    if (url && url !== rec.url && isWebUrl(url)) {
-      rec.url = url;
-      rec.kind = classify(url);
-    }
+    this.updateAddress(rec, tab.url || tab.pendingUrl);
     if (tab.title) rec.title = tab.title;
     if (tab.favIconUrl) rec.favIconUrl = tab.favIconUrl;
     return rec;
+  }
+
+  /** A tab can visit several pages. Anchors and tracking parameters still refer to the same page. */
+  updateAddress(rec, url) {
+    if (!url || url === rec.url) return;
+    const next = isWebUrl(url) ? url : '';
+    if (next === rec.url) return;
+    if (normalizeUrl(next) !== normalizeUrl(rec.url)) {
+      delete this.state.spawns[rec.tabId];
+      this.pendingCaptures.delete(rec);
+      rec.freeze = null;
+      rec.excerptUrl = '';
+      rec.signalsUrl = '';
+      rec.restFailedClock = null;
+    }
+    rec.url = next;
+    rec.kind = classify(next);
+    this.touch();
   }
 
   /** Match a tab to a record from the previous session or from a just-closed window. */
@@ -703,6 +719,7 @@ export class Engine {
    */
   async captureInto(tab, rec, timeout = CAPTURE_TIMEOUT) {
     if (!tab || unloaded(tab) || !isWebUrl(tab.url)) return false;
+    this.pendingCaptures.delete(rec);
     const wantText = this.settings.captureText && rec.excerptUrl !== tab.url;
     const res = await this.p.tabs.sendMessage(tab.id, { type: 'ebb:capture', text: wantText }, timeout);
     if (!res || typeof res !== 'object' || (res.url && res.url !== tab.url)) return false;
@@ -734,7 +751,7 @@ export class Engine {
     this.touch();
   }
 
-  /** Outside the queue: capture a tab you just left, so tidying it later needs no round trip. */
+  /** Capture the page when you leave it, even if it is closed before the next tidy pass. */
   async refreshCapture(tabId) {
     const req = await this.dispatch('captureRequest', tabId);
     if (!req) return;
@@ -747,12 +764,17 @@ export class Engine {
     if (!rec) return null;
     const tab = await this.p.tabs.get(tabId);
     if (!tab || tab.discarded || !isWebUrl(tab.url)) return null;
-    return { url: tab.url, text: this.settings.captureText && rec.excerptUrl !== tab.url };
+    const request = { url: tab.url, text: this.settings.captureText && rec.excerptUrl !== tab.url };
+    this.pendingCaptures.set(rec, request);
+    return request;
   }
 
   async applyCapture(tabId, res, req) {
     const rec = this.state.tabs[tabId];
-    if (!rec || rec.url !== req.url || (res.url && res.url !== req.url)) return;
+    // The page can reply after another capture, a navigation, or a more recent input event.
+    if (!rec || this.pendingCaptures.get(rec) !== req) return;
+    this.pendingCaptures.delete(rec);
+    if (rec.url !== req.url || (res.url && res.url !== req.url)) return;
     await this.applyCaptureResult(rec, res, req.url, req.text);
   }
 
@@ -855,18 +877,14 @@ export class Engine {
   }
 
   /** Save to the Library, keeping one entry per page: an older entry for the same page is folded in. */
-  async addToLibrary(item, { preferNewer = false, alreadySaved = false } = {}) {
+  async addToLibrary(item, { keepSince, alreadySaved = false } = {}) {
     item.key = normalizeUrl(item.url);
     const copies = item.reason === 'receipt' ? [] : (await this.p.repo.findBy('library', 'key', item.key))
       .filter((old) => old.reason !== 'receipt' && !(alreadySaved && old.id === item.id))
       .sort((a, b) => b.archivedAt - a.archivedAt);
-    if (preferNewer && copies.some((old) => old.archivedAt >= item.archivedAt)) return null;
-    for (const old of copies) {
-      item.excerpt ||= old.excerpt || '';
-      item.description ||= old.description || '';
-      item.freeze ||= old.freeze || null;
-      item.visits = Math.max(item.visits || 0, old.visits || 0);
-    }
+    if (keepSince != null && copies.some((old) => old.archivedAt >= keepSince)) return null;
+    // Importing an updated backup replaces a snapshot. Only live closures add another tab.
+    mergePage(item, copies, { combineTabs: keepSince == null });
     const oldIds = copies.map((old) => old.id).filter((id) => id !== item.id);
     if (!alreadySaved || oldIds.length) await this.p.repo.put('library', item, oldIds);
     return item;
@@ -883,6 +901,7 @@ export class Engine {
     if (tab.status === 'complete') await this.captureInto(tab, rec, 400);
     if (rec.dirty) return null;
     const item = await this.libraryItem(rec, { reason, batchId });
+    if (batchId) item.windowId = tab.windowId;
     // Keep a recoverable copy before closing. Leave any older Library entry intact until Chrome succeeds.
     await this.p.repo.put('library', item);
     if (!(await this.closeSavedTab(tab, rec, { individual: reason === 'manual' }))) {
@@ -990,7 +1009,7 @@ export class Engine {
     delete this.state.tabs[oldId];
     rec.tabId = newId;
     this.state.tabs[newId] = rec;
-    for (const map of [this.state.pendingRestore, this.state.pendingDiscard]) {
+    for (const map of [this.state.pendingRestore, this.state.pendingDiscard, this.state.spawns]) {
       if (oldId in map) {
         map[newId] = map[oldId];
         delete map[oldId];
@@ -1039,23 +1058,38 @@ export class Engine {
     return true;
   }
 
+  async restoreItem(id, options) {
+    const item = await this.p.repo.get('library', id);
+    if (!item) return null;
+    return this.restorePage(item, options, batchTabs(item).slice(0, -1));
+  }
+
+  /** Commit each successful restore so retrying a partial batch cannot reopen completed tabs. */
+  async restorePage(item, options = {}, remaining = []) {
+    const tab = await this.openLibraryTab(item, options);
+    if (!tab) return null;
+    if (remaining.length) {
+      await this.p.repo.put('library', { ...item, ...remaining.at(-1), otherTabs: remaining.slice(0, -1) });
+    } else {
+      await this.p.repo.delete('library', item.id);
+    }
+    this.touch();
+    await this.log({ type: 'restore', from: options.from || 'library', host: hostOf(item.url) });
+    await this.refreshHostMult();
+    return tab;
+  }
+
   /**
    * Bring a Library item back. Recently closed tabs come back with their history.
    * options.active      open it in front (default) or behind the current tab
    * options.unloaded    open it unloaded (undo of a batch: nothing reloads all at once)
    * options.intoTabId   load it in this tab instead of a new one (the address bar's "current tab")
    */
-  async restoreItem(id, { active = true, unloaded: restUnloaded = false, from = 'library', windowId, intoTabId } = {}) {
-    const item = await this.p.repo.get('library', id);
-    if (!item || !isWebUrl(item.url)) return null;
+  async openLibraryTab(item, { active = true, unloaded: restUnloaded = false, windowId, intoTabId }) {
+    if (!isWebUrl(item.url)) return null;
     if (!restUnloaded) {
       const open = await this.reuseOpenTab(item.url, active);
-      if (open) {
-        await this.p.repo.delete('library', id);
-        await this.log({ type: 'restore', from, host: hostOf(item.url) });
-        this.touch();
-        return open;
-      }
+      if (open) return open;
     }
     let tab = null;
     if (intoTabId != null) {
@@ -1098,13 +1132,9 @@ export class Engine {
     this.markActive(rec);
     if (restUnloaded) {
       rec.stage = 'resting';
-      this.state.pendingDiscard[tab.id] = true;
+      this.state.pendingDiscard[tab.id] = item.url;
     }
     this.queueRestore(tab.id, item.freeze, item.url);
-    await this.p.repo.delete('library', id);
-    await this.log({ type: 'restore', from, host: hostOf(item.url) });
-    await this.refreshHostMult();
-    this.touch();
     return tab;
   }
 
@@ -1143,7 +1173,8 @@ export class Engine {
     try {
       const sessions = await this.p.sessions.getRecentlyClosed({ maxResults: 25 });
       const want = normalizeUrl(item.url);
-      const hit = sessions.find((s) => s.tab && normalizeUrl(s.tab.url) === want);
+      const hit = sessions.find((s) => s.tab?.url === item.url)
+        || sessions.find((s) => s.tab && normalizeUrl(s.tab.url) === want);
       if (!hit) return null;
       const restored = await this.p.sessions.restore(hit.tab.sessionId);
       return restored?.tab || null;
@@ -1154,16 +1185,22 @@ export class Engine {
 
   /** Undo restores open tabs in the background; unload each as soon as it has its URL. */
   async discardPending(tab) {
-    if (tab.active || tab.discarded) {
-      delete this.state.pendingDiscard[tab.id];
-      this.touch();
-      return;
-    }
-    if (!isWebUrl(tab.url)) return;
+    if (!tab.active && !unloaded(tab) && !isWebUrl(tab.url)) return;
+    const target = this.state.pendingDiscard[tab.id];
     delete this.state.pendingDiscard[tab.id];
-    const d = await this.p.tabs.discard(tab.id);
-    if (d && d.id !== tab.id) this.replaceTabId(tab.id, d.id);
     this.touch();
+    // Queued tab events can describe an earlier page, before the user clicked or navigated.
+    const current = await this.p.tabs.get(tab.id);
+    const rec = this.state.tabs[tab.id];
+    if (!current || !rec || unloaded(current)) return;
+    const url = target === true ? rec.url : target;
+    rec.stage = 'live';
+    if (normalizeUrl(current.pendingUrl || current.url) !== normalizeUrl(url)) return;
+    if (protection(current, rec, this.ctx({ paused: false }))) return;
+    const discarded = await this.p.tabs.discard(tab.id);
+    if (!discarded) return;
+    rec.stage = 'resting';
+    if (discarded.id !== tab.id) this.replaceTabId(tab.id, discarded.id);
   }
 
   // ---------------------------------------------------------------- tab events
@@ -1189,6 +1226,7 @@ export class Engine {
 
   async onTabActivated({ tabId, windowId }) {
     this.accrue();
+    delete this.state.pendingDiscard[tabId];
     const prevId = this.state.activeByWindow[windowId];
     this.state.activeByWindow[windowId] = tabId;
     const prev = prevId != null && prevId !== tabId ? this.state.tabs[prevId] : null;
@@ -1200,6 +1238,7 @@ export class Engine {
     const tab = await this.p.tabs.get(tabId);
     if (!tab) return;
     const rec = this.ensureRecord(tab);
+    this.pendingCaptures.delete(rec);
     if (rec.stage === 'shelved' && this.shelfGroupIds().has(tab.groupId)) {
       await this.restoreFromShelf(tabId, { activate: false });
       return;
@@ -1274,7 +1313,7 @@ export class Engine {
       }
     }
     this.touch();
-    return { freeze, signals };
+    return { url: tab.url, freeze, signals };
   }
 
   /**
@@ -1284,7 +1323,7 @@ export class Engine {
   async pageLoaded(tabId) {
     const work = await this.dispatch('takePageWork', tabId);
     if (!work) return;
-    if (work.freeze) await this.p.tabs.sendMessage(tabId, { type: 'ebb:restore', freeze: work.freeze }, 1500);
+    if (work.freeze) await this.p.tabs.sendMessage(tabId, { type: 'ebb:restore', url: work.url, freeze: work.freeze }, 1500);
     if (!work.signals) return;
     await (this.p.sleep ? this.p.sleep(SIGNALS_DELAY) : new Promise((r) => setTimeout(r, SIGNALS_DELAY)));
     const signals = await this.p.tabs.sendMessage(
@@ -1293,14 +1332,14 @@ export class Engine {
       1500,
     );
     if (!signals) return;
-    const toast = await this.dispatch('onPageSignals', tabId, signals);
-    if (toast) await this.p.tabs.sendMessage(tabId, { type: 'ebb:toast', toast }, 1500);
+    const toast = await this.dispatch('onPageSignals', tabId, signals, work.url);
+    if (toast) await this.p.tabs.sendMessage(tabId, { type: 'ebb:toast', url: work.url, toast }, 1500);
   }
 
-  async onPageSignals(tabId, raw) {
+  async onPageSignals(tabId, raw, url) {
     if (!raw || typeof raw !== 'object' || !this.settings.mission || this.settings.paused) return null;
     const tab = await this.p.tabs.get(tabId);
-    if (!tab || !isWebUrl(tab.url)) return null;
+    if (!tab || !isWebUrl(tab.url) || tab.url !== url) return null;
     const rec = this.ensureRecord(tab);
     const hunt = rec.huntId && this.state.hunts[rec.huntId];
     if (!hunt || (hunt.offeredAt && this.now() - hunt.offeredAt < OFFER_COOLDOWN)) return null;
@@ -1414,8 +1453,8 @@ export class Engine {
     // whatever transition type the browser reports for that load.
     const restoring = rec.keepHuntOnce && rec.huntId && normalizeUrl(url) === normalizeUrl(before || rec.url);
     delete rec.keepHuntOnce;
-    rec.url = url;
-    rec.kind = classify(url);
+    this.updateAddress(rec, url);
+    this.pendingCaptures.delete(rec);
     // A new document starts without unsaved typing; a same-document change (pushState, #hash)
     // keeps whatever the page reported, since the page will not report it again.
     if (!sameDocument) rec.dirty = false;
@@ -1476,8 +1515,12 @@ export class Engine {
 
   // ---------------------------------------------------------------- Later lane
 
-  async addLater({ url, title, source = null }) {
+  async addLater({ url, title, source = null }, record = null) {
     const item = { id: this.p.id('later'), url, title: title || prettyUrl(url), savedAt: this.now(), openedAt: null, source };
+    if (record) {
+      item.freeze = record.freeze;
+      item.visits = record.visits;
+    }
     await this.p.repo.put('later', item);
     this.state.counts.later = (this.state.counts.later || 0) + 1;
     this.touch();
@@ -1502,6 +1545,11 @@ export class Engine {
         rec.huntId = item.source.huntId;
         rec.keepHuntOnce = true;
       }
+      if (item.freeze) {
+        rec.freeze = item.freeze;
+        this.queueRestore(tab.id, item.freeze, item.url);
+      }
+      rec.visits = Math.max(rec.visits, finite(item.visits));
       rec.restored = true;
       rec.fresh = false;
     }
@@ -1517,10 +1565,12 @@ export class Engine {
   }
 
   async expireLater(now) {
-    const items = await this.p.repo.getAll('later');
-    for (const item of items) {
+    // An expired entry gets today's archive date. Process the newest copy first.
+    const items = await this.p.repo.getAll('later', 'savedAt');
+    for (const item of items.reverse()) {
       if (!isExpired(item, now, this.settings.laterExpireDays)) continue;
-      await this.addToLibrary({
+      // An old link reaching its expiry date should not replace a more recent archive or its Undo.
+      const saved = await this.addToLibrary({
         id: this.p.id('lib'),
         url: item.url,
         key: normalizeUrl(item.url),
@@ -1532,14 +1582,14 @@ export class Engine {
         reason: 'later-expired',
         batchId: null,
         archivedAt: now,
-        freeze: null,
+        freeze: item.freeze || null,
         excerpt: '',
         description: '',
-        visits: 0,
+        visits: item.visits || 0,
         fromStage: 'later',
-      });
+      }, { keepSince: item.savedAt });
       await this.p.repo.delete('later', item.id);
-      await this.log({ type: 'archive', from: 'later', host: hostOf(item.url), reason: 'later-expired' });
+      if (saved) await this.log({ type: 'archive', from: 'later', host: hostOf(item.url), reason: 'later-expired' });
     }
     this.state.counts.later = await this.p.repo.count('later');
     this.touch();
@@ -1550,7 +1600,9 @@ export class Engine {
     const rec = this.ensureRecord(tab);
     if (tab.status === 'complete') await this.captureInto(tab, rec, 400);
     if (rec.dirty) return null;
-    const item = await this.addLater({ url: tab.url, title: tab.title || rec.title, source: { url: '', title: '', huntId: rec.huntId || null } });
+    const item = await this.addLater({
+      url: tab.url, title: tab.title || rec.title, source: { url: '', title: '', huntId: rec.huntId || null },
+    }, rec);
     if (!(await this.closeSavedTab(tab, rec, { individual: true }))) {
       await this.removeLater(item.id);
       return null;
@@ -1573,16 +1625,30 @@ export class Engine {
 
   // ---------------------------------------------------------------- batches
 
+  /** Make Undo available as soon as the first tab closes, even if a later save fails. */
+  async archiveBatch(entries, { kind, label }) {
+    const batch = { id: this.p.id('batch'), kind, at: this.now(), sessionId: await this.p.session?.get(), count: 0 };
+    const reason = kind === 'tuck' ? 'mission' : 'fresh-start';
+    const type = kind === 'tuck' ? 'tuck' : 'archive';
+    for (const { tab, rec } of entries) {
+      if (!(await this.archiveTab(tab, rec, { reason, type, batchId: batch.id }))) continue;
+      batch.count += 1;
+      batch.label = label(batch.count);
+      this.state.lastBatch = batch;
+      this.touch();
+    }
+    return batch.count ? { count: batch.count, batchId: batch.id } : { count: 0 };
+  }
+
   /** Mission accomplished: archive the other tabs of the hunt and keep a receipt. */
   async tuckHunt(huntId, exceptTabId = null) {
     const hunt = this.state.hunts[huntId];
     if (!hunt) return { count: 0 };
-    const batchId = this.p.id('batch');
     const entries = (await this.huntTabs(huntId)).filter(({ tab }) => tab.id !== exceptTabId);
-    let count = 0;
-    for (const { tab, rec } of entries) {
-      if (await this.archiveTab(tab, rec, { reason: 'mission', batchId, type: 'tuck' })) count += 1;
-    }
+    const { count, batchId } = await this.archiveBatch(entries, {
+      kind: 'tuck',
+      label: (n) => `Tucked away ${plural(n, 'tab')} from “${huntLabel(hunt)}”`,
+    });
     if (!count) return { count };
     if (exceptTabId != null) {
       const receiptTab = await this.p.tabs.get(exceptTabId);
@@ -1593,13 +1659,6 @@ export class Engine {
       }
     }
     hunt.doneAt = this.now();
-    this.state.lastBatch = {
-      id: batchId,
-      kind: 'tuck',
-      at: this.now(),
-      count,
-      label: `Tucked away ${plural(count, 'tab')} from “${huntLabel(hunt)}”`,
-    };
     this.touch();
     return { count, batchId };
   }
@@ -1609,17 +1668,13 @@ export class Engine {
     const tabs = await this.p.tabs.query({ windowType: 'normal' });
     const ctx = this.ctx({ paused: false });
     const shelfIds = this.shelfGroupIds();
-    const batchId = this.p.id('batch');
-    let count = 0;
-    for (const tab of tabs) {
-      const rec = this.ensureRecord(tab);
-      if (protection(tab, rec, ctx) || this.heldByGroup(tab, shelfIds)) continue;
-      if (await this.archiveTab(tab, rec, { reason: 'fresh-start', batchId })) count += 1;
-    }
-    if (!count) return { count };
-    this.state.lastBatch = { id: batchId, kind: 'fresh-start', at: this.now(), count, label: `Fresh start: ${plural(count, 'tab')} moved to the Library` };
-    this.touch();
-    return { count, batchId };
+    const entries = tabs
+      .map((tab) => ({ tab, rec: this.ensureRecord(tab) }))
+      .filter(({ tab, rec }) => !protection(tab, rec, ctx) && !this.heldByGroup(tab, shelfIds));
+    return this.archiveBatch(entries, {
+      kind: 'fresh-start',
+      label: (n) => `Fresh start: ${plural(n, 'tab')} moved to the Library`,
+    });
   }
 
   async shelveWhere(predicate) {
@@ -1636,22 +1691,56 @@ export class Engine {
     return count;
   }
 
-  /** Undo a batch. Its tabs come back unloaded, so nothing reloads all at once. */
-  async undoBatch(batchId) {
-    const items = (await this.p.repo.getAll('library'))
-      .filter((i) => i.batchId === batchId && i.reason !== 'receipt')
-      .sort((a, b) => a.archivedAt - b.archivedAt);
+  /** Undo restores background tabs. Resume brings the first successfully reopened tab to the front. */
+  async restoreBatch(items, { from, huntId, originalWindows = false }) {
+    const pages = items.filter((item) => item.reason !== 'receipt');
+    pages.sort((a, b) => from === 'undo' ? a.archivedAt - b.archivedAt : b.archivedAt - a.archivedAt);
     let count = 0;
-    for (const item of items) {
-      if (await this.restoreItem(item.id, { unloaded: true, from: 'undo' })) count += 1;
+    let remaining = 0;
+    for (const page of pages) {
+      const tabs = batchTabs(page);
+      const pending = new Set(tabs);
+      for (const tab of tabs) {
+        if (huntId && tab.huntId !== huntId) continue;
+        const active = from === 'resume' && count === 0;
+        const windowId = originalWindows ? tab.windowId : undefined;
+        const others = [...pending].filter((other) => other !== tab);
+        const opened = await this.restorePage({ ...page, ...tab }, { active, unloaded: !active, windowId, from }, others);
+        if (opened) {
+          pending.delete(tab);
+          count += 1;
+        } else {
+          remaining += 1;
+        }
+      }
     }
-    for (const item of await this.p.repo.getAll('library')) {
-      if (item.batchId === batchId && item.reason === 'receipt') await this.p.repo.delete('library', item.id);
+    return { count, remaining };
+  }
+
+  async undoBatch(batchId, { fromHunt } = {}) {
+    if (!batchId || typeof batchId !== 'string') return { count: 0 };
+    const items = await this.p.repo.findBy('library', 'batchId', batchId);
+    if (fromHunt && (!items.length || items.some((item) =>
+      !['mission', 'receipt'].includes(item.reason) || batchTabs(item).some((tab) => tab.huntId !== fromHunt)))) {
+      return { count: 0 };
     }
-    if (this.state.lastBatch?.id === batchId) this.state.lastBatch = null;
+    const batch = this.state.lastBatch?.id === batchId ? this.state.lastBatch : null;
+    const originalWindows = batch?.sessionId != null && batch.sessionId === await this.p.session?.get();
+    const result = await this.restoreBatch(items, { from: 'undo', originalWindows });
+    if (result.remaining) {
+      if (batch) {
+        batch.count = result.remaining;
+        batch.label = `${plural(result.remaining, 'tab')} still in the Library`;
+        batch.at = this.now();
+        this.touch();
+      }
+      return result;
+    }
+    for (const item of items) if (item.reason === 'receipt') await this.p.repo.delete('library', item.id);
+    if (batch) this.state.lastBatch = null;
     if (this.state.resume?.batchId === batchId) this.state.resume = null;
     this.touch();
-    return { count };
+    return result;
   }
 
   // ---------------------------------------------------------------- resume
@@ -1663,24 +1752,30 @@ export class Engine {
   }
 
   /** Keep one hunt in view and shelve the rest. */
-  async focusHunt(huntId) {
+  async focusHunt(huntId, requestedBatchId) {
+    if (requestedBatchId && (this.state.resume?.batchId !== requestedBatchId || !this.state.resume.hunts.some((h) => h.huntId === huntId && h.open))) {
+      return { count: 0 };
+    }
     const count = await this.shelveWhere((rec) => rec.huntId !== huntId);
     this.dismissResume();
     return { count };
   }
 
   /** Reopen a hunt whose tabs did not come back after a restart. */
-  async reopenHunt(huntId) {
-    const batchId = this.state.resume?.batchId;
-    const items = (await this.p.repo.getAll('library'))
-      .filter((i) => i.huntId === huntId && i.reason !== 'receipt' && (!batchId || i.batchId === batchId))
-      .sort((a, b) => b.archivedAt - a.archivedAt);
-    let count = 0;
-    for (const [i, item] of items.entries()) {
-      if (await this.restoreItem(item.id, { active: i === 0, unloaded: i > 0, from: 'resume' })) count += 1;
+  async reopenHunt(huntId, requestedBatchId) {
+    const resume = this.state.resume;
+    const hunt = resume?.hunts.find((entry) => entry.huntId === huntId);
+    if (!hunt?.closed || !resume.batchId || (requestedBatchId && requestedBatchId !== resume.batchId)) return { count: 0 };
+    const items = await this.p.repo.findBy('library', 'batchId', resume.batchId);
+    const result = await this.restoreBatch(items, { from: 'resume', huntId });
+    if (result.remaining) {
+      hunt.open += result.count;
+      hunt.closed = result.remaining;
+      this.touch();
+    } else {
+      this.dismissResume();
     }
-    this.dismissResume();
-    return { count };
+    return result;
   }
 
   // ---------------------------------------------------------------- keep
@@ -1749,7 +1844,6 @@ export class Engine {
 
   async daily(now) {
     if (now - this.state.lastDaily < DAY) return;
-    this.state.lastDaily = now;
     await this.expireLater(now);
     this.state.hostMultAt = 0;
     await this.refreshHostMult();
@@ -1768,6 +1862,7 @@ export class Engine {
     for (const [id, hunt] of Object.entries(this.state.hunts)) {
       if (!live.has(id) && now - hunt.lastActiveAt > 30 * DAY) delete this.state.hunts[id];
     }
+    this.state.lastDaily = now;
     this.touch();
   }
 
@@ -1778,6 +1873,7 @@ export class Engine {
     switch (msg?.type) {
       case 'ebb:dirty': {
         const rec = tab && this.state.tabs[tab.id];
+        if (rec) this.pendingCaptures.delete(rec);
         if (rec && rec.dirty !== Boolean(msg.dirty)) {
           rec.dirty = Boolean(msg.dirty);
           this.touch();
@@ -1831,9 +1927,14 @@ export class Engine {
         };
       }
       case 'undo': {
-        const items = data.batchId ? await this.p.repo.findBy('library', 'batchId', data.batchId) : [];
-        if (!own?.huntId || !items.some((i) => i.huntId === own.huntId)) return { toast: { text: 'Nothing to bring back.', timeoutMs: 3000 } };
-        const { count } = await this.undoBatch(data.batchId);
+        if (!own?.huntId) return { toast: { text: 'Nothing to bring back.', timeoutMs: 3000 } };
+        const { count, remaining } = await this.undoBatch(data.batchId, { fromHunt: own.huntId });
+        if (remaining) return { toast: {
+          text: `Brought back ${plural(count, 'tab')}. ${plural(remaining, 'tab')} still in the Library.`,
+          actions: [{ id: 'undo', label: 'Retry', data: { batchId: data.batchId } }],
+          timeoutMs: 8000,
+        } };
+        if (!count) return { toast: { text: 'Nothing to bring back.', timeoutMs: 3000 } };
         return { toast: { text: `Brought back ${plural(count, 'tab')}.`, timeoutMs: 3000 } };
       }
       case 'show-shelf': {
@@ -1844,7 +1945,8 @@ export class Engine {
       case 'open-later': {
         const item = await this.p.repo.get('later', data.laterId);
         if (!item) return { toast: { text: 'Already opened.', timeoutMs: 2500 } };
-        await this.openLater(data.laterId, { active: false, opener: tab });
+        const opened = await this.openLater(data.laterId, { active: false, opener: tab });
+        if (!opened) return { toast: { text: 'Couldn’t open this page. It’s still in Later.', timeoutMs: 4000 } };
         return { toast: { text: 'Opened in a background tab.', timeoutMs: 2500 } };
       }
       default:
@@ -1906,9 +2008,9 @@ export class Engine {
       case 'fresh-start':
         return this.freshStart();
       case 'focus-hunt':
-        return this.focusHunt(msg.huntId);
+        return this.focusHunt(msg.huntId, msg.batchId);
       case 'reopen-hunt':
-        return this.reopenHunt(msg.huntId);
+        return this.reopenHunt(msg.huntId, msg.batchId);
       case 'dismiss-resume':
         this.dismissResume();
         return { ok: true };
@@ -1918,6 +2020,8 @@ export class Engine {
         return { ok: true };
       case 'clear-library':
         await this.p.repo.clear('library');
+        this.state.lastBatch = null;
+        this.dismissResume();
         this.touch();
         return { ok: true };
       default:
@@ -1941,7 +2045,7 @@ export class Engine {
     const later = (await this.matchingLater(q))
       .slice(0, 2)
       .map((i) => ({ url: i.url, title: i.title, where: 'Later' }));
-    const library = (await this.library({ q, limit: 8 })).items.map((i) => ({
+    const library = (await searchLibrary(this.p.repo, { q, limit: 8 }, false)).items.map((i) => ({
       url: i.url,
       title: i.title,
       where: i.huntName && i.huntName !== 'Later' ? `Library · ${i.huntName}` : 'Library',
@@ -1968,7 +2072,7 @@ export class Engine {
     const later = address ? laterItems.find((i) => i.url === q) : laterItems[0];
     let item = null;
     if (!later) {
-      item = address ? await this.findLibraryItemByUrl(q) : (await this.library({ q, limit: 1 })).items[0];
+      item = address ? await this.findLibraryItemByUrl(q) : (await searchLibrary(this.p.repo, { q, limit: 1 }, false)).items[0];
     }
     const active = disposition !== 'newBackgroundTab';
     const intoTabId = disposition === 'currentTab' && current && !current.pinned ? current.id : undefined;
@@ -2076,16 +2180,8 @@ export class Engine {
     };
   }
 
-  async library({ q = '', limit = 60, offset = 0 } = {}) {
-    const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
-    const all = (await this.p.repo.getAll('library')).sort((a, b) => b.archivedAt - a.archivedAt);
-    const hits = terms.length
-      ? all.filter((i) => {
-          const hay = `${i.title} ${i.url} ${i.huntName} ${i.excerpt} ${i.description}`.toLowerCase();
-          return terms.every((t) => hay.includes(t));
-        })
-      : all;
-    return { total: hits.length, items: hits.slice(offset, offset + limit) };
+  library(query) {
+    return searchLibrary(this.p.repo, query);
   }
 
   async exportData() {
@@ -2120,7 +2216,7 @@ export class Engine {
             const sameKind = (saved.reason === 'receipt') === (item.reason === 'receipt');
             if (!samePage || !sameKind || saved.archivedAt >= item.archivedAt) continue;
           }
-          if (!(await this.addToLibrary({ ...item }, { preferNewer: true }))) continue;
+          if (!(await this.addToLibrary({ ...item }, { keepSince: item.archivedAt }))) continue;
         } else {
           await this.p.repo.put(store, item);
         }

@@ -102,9 +102,35 @@ export function openRepo({ indexedDB = globalThis.indexedDB, IDBKeyRange = globa
       const { os } = await store(name);
       return (await result(os.get(key))) ?? null;
     },
-    async getAll(name) {
+    async getAll(name, index) {
       const { os } = await store(name);
-      return result(os.getAll());
+      return result((index ? os.index(index) : os).getAll());
+    },
+    /** Read one newest-first page and its total in the same transaction. */
+    async recent(name, index, offset, limit) {
+      const { os } = await store(name);
+      const ordered = os.index(index);
+      const count = result(ordered.count());
+      const page = new Promise((resolve, reject) => {
+        const items = [];
+        if (!limit) return resolve(items);
+        const request = ordered.openCursor(null, 'prev');
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return resolve(items);
+          if (offset > 0) {
+            cursor.advance(offset);
+            offset = 0;
+            return;
+          }
+          items.push(cursor.value);
+          if (items.length >= limit) resolve(items);
+          else cursor.continue();
+        };
+      });
+      const [total, items] = await Promise.all([count, page]);
+      return { total, items };
     },
     async delete(name, key) {
       const { tx, os } = await store(name, 'readwrite');

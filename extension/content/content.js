@@ -68,11 +68,10 @@
     else return;
     soon();
   }, true);
-  on(document, 'submit', (e) => {
-    for (const el of touched) if (e.target?.contains?.(el)) touched.delete(el);
-    editedAt = 0;
-    soon();
-  }, true);
+  // A submit handler can reject the save. Only clearing/removing the field or navigating
+  // away establishes that the draft is gone. Other forms can also have edits of their own.
+  on(document, 'submit', soon, true);
+  on(document, 'reset', soon, true);
   on(document, 'keyup', (e) => {
     if (e.key === 'Enter' && (touched.size || editedAt)) soon();
   }, true);
@@ -216,16 +215,18 @@
     if (['PageDown', 'PageUp', 'ArrowDown', 'ArrowUp', 'Home', 'End', ' '].includes(e.key)) userScrolled = true;
   }, true);
 
-  function restore(freeze) {
+  function restore(freeze, url) {
     if (!freeze || typeof freeze !== 'object') return;
+    // A single-page app can change articles while waiting for layout or media metadata.
+    const stillHere = () => alive() && location.href === url;
+    if (!stillHere()) return;
     const wanted = Math.max(0, Number(freeze.scrollY) || 0);
     const ratio = Math.min(1, Math.max(0, Number(freeze.scrollRatio) || 0));
     // Only if the page did not restore its own position (and you haven't scrolled).
     if (wanted >= 100 && window.scrollY < 50) {
-      userScrolled = false;
       let tries = 0;
       const step = () => {
-        if (userScrolled) return;
+        if (userScrolled || !stillHere()) return;
         const doc = document.scrollingElement || document.documentElement;
         const range = Math.max(0, doc.scrollHeight - window.innerHeight);
         window.scrollTo({ top: range >= wanted ? wanted : Math.round(ratio * range), behavior: 'instant' });
@@ -233,14 +234,14 @@
       };
       step();
     }
-    restoreMedia(freeze.media);
+    restoreMedia(freeze.media, stillHere);
   }
 
-  function restoreMedia(media) {
+  function restoreMedia(media, stillHere) {
     const seconds = Number(Array.isArray(media) ? media[0]?.currentTime : 0) || 0;
     if (seconds < 5) return;
     const apply = (el) => {
-      if (el.currentTime >= 1) return; // the site already resumed it
+      if (!stillHere() || el.currentTime >= 1) return; // the page changed or the site already resumed it
       try {
         el.currentTime = seconds;
       } catch {
@@ -407,14 +408,14 @@
         sendResponse(signals(msg.reference, msg.flags));
         break;
       case 'ebb:restore':
-        restore(msg.freeze);
+        restore(msg.freeze, msg.url);
         sendResponse({ ok: true });
         break;
       case 'ebb:link-info':
         sendResponse(linkInfo(msg.url));
         break;
       case 'ebb:toast':
-        showToast(msg.toast);
+        if (!msg.url || msg.url === location.href) showToast(msg.toast);
         sendResponse({ ok: true });
         break;
       default:

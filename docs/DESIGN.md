@@ -24,10 +24,10 @@ chrome.* events ──► lib/wiring.js ──► Engine.dispatch(handler) ─�
 
 - **`lib/engine.js`** holds all behavior. It never touches `chrome.*` directly; it calls *ports*. `lib/chrome-ports.js` implements them on Chrome, and `test/fakes/fake-browser.js` implements them in memory for tests.
 - **Serialized handlers.** The MV3 service worker can be stopped at any moment, so each handler runs through `dispatch()`, a promise queue that loads state on demand, runs one handler at a time and saves afterwards (at most once a second; the worker lives 30 seconds past its last event, so nothing is lost).
-- **Page round trips run outside the queue.** Asking a page for its scroll position or reading a confirmation page can be slow, so that work is `spawn()`ed outside the queue and its results are applied back through `dispatch()`. The queue stays responsive to tab events.
+- **Page state.** Leaving a tab starts a capture outside the queue. Only the latest request for that tab can update its record. Navigation, activation and new draft messages invalidate outstanding requests. Before unloading or closing a loaded tab, the engine asks the page again inside the queue and rechecks the tab in Chrome.
 - **The pure rules** live in small modules with no browser access: `lifetimes.js`, `hunts.js`, `search.js`, `classify.js`, `mission.js`, `later.js`, `ledger.js`, `settings.js`.
 - **Storage.** Live state (tab records, hunts, the clock) is one object in `chrome.storage.local`, saved often, so it is kept small. Everything that grows lives in IndexedDB:
-  - `library`: closed tabs. The normalized URL is the `key` index, so each page is kept once.
+  - `library` holds one entry per normalized URL, with confirmation receipts kept separately. `lib/library.js` merges copies and handles search. Unfiltered pages use the `archivedAt` index in reverse order. Text searches still read the indexed records to check all query terms. Undo and Reopen use the `batchId` index.
   - `later`: queued links.
   - `ledger`: action events.
   - `snapshots`: text snippets of open pages, by normalized URL. They used to sit in each tab record and made up most of every save.
@@ -86,6 +86,8 @@ When a page in a hunt with at least three tabs finishes loading, Ebb waits brief
 
 `webNavigation.onCreatedNavigationTarget` reports tabs a page opens. In *guard* mode, background tabs beyond the fourth from the same page within five minutes are closed right away and saved as Later items, named after the clicked link's text. *Always* queues every background tab, *off* never does. Unread items move to the Library after 14 days.
 
+The guard starts over when the source tab navigates to another normalized URL. Sending an open tab to Later also stores its scroll position, media time and visit count. Expiry processes the newest saves first and preserves any Library entry archived since the Later save.
+
 ## Restarts, reloads and closed windows
 
 Tab ids change when the browser restarts. They don't when Ebb itself is reloaded, but both empty `chrome.storage.session`. So when the engine loads with an empty session marker, it checks whether most of the tabs it knew still exist with the same addresses:
@@ -102,7 +104,7 @@ Recovery records the browser session marker so tab events and `runtime.onStartup
 - **Off the Shelf:** selecting a shelved tab ungroups it and moves it next to the other tabs of its hunt, or just before the Shelf.
 - **From the Library:** if the page is open again, Ebb switches to that tab. Otherwise, a tab closed in the last six hours that is still in Chrome's *Recently closed* list is restored with `sessions.restore`, so it comes back with its back/forward history. Session restore puts a tab back in its old window and group, which may be the collapsed Shelf. Ebb then takes it out of the Shelf and moves it to the window the request came from. Failing that, a new tab opens just before the Shelf. Taking a tab off the Shelf folds the rest of the Shelf away again.
 - **Scroll position:** a pending restore is tied to the page's address and applied when that page finishes loading, and only if the page didn't restore its own position. Chrome starts reloading an unloaded tab the moment it is selected, so Ebb decides this from its own record rather than from `tab.discarded`.
-- **Undo of a batch:** the tabs reopen in the background and are unloaded as soon as each one has its address, so dozens of tabs never load at once.
+- **Undo and Reopen.** A Library row keeps extra copies closed in the same batch in `otherTabs`, with each tab's address, task and position. Undo requests the original window only while the browser session marker still matches. It opens tabs in the background and checks the current page and protections before unloading. Reopen brings the first successful tab of the chosen task to the front. Each success removes only that tab from the saved batch. A failed open leaves the tab available to retry.
 
 ## Toasts and their buttons
 
@@ -125,7 +127,8 @@ Every action is an event: `rest`, `shelve`, `archive`, `tuck`, `later`, `restore
   - Library restore with history, including a page closed from the Shelf coming back outside it
   - the Later lane and mission accomplished with Undo, clicking the real toast buttons
   - the first-time explanation and its *Show me* button
-  - address-bar search and the side panel
+  - address-bar search, Library paging and filtering in the side panel
+  - rejected form submissions, reading positions in Later and delayed restores after navigation
 
 ## Ideas for later
 
