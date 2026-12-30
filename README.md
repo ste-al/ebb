@@ -17,7 +17,7 @@ Nothing is lost, and there is nothing to organize.</p>
 
 Most tab tools ask you to do the work: save sessions, sort groups, decide what to close. Ebb takes the opposite approach. It watches which tabs you actually use and lets the rest drift out of the way in reversible stages, at moments when you won't notice, and it keeps your place on every page so that coming back is one click.
 
-**Status:** v0.2 for Chrome 116+ (Manifest V3). See the [changelog](CHANGELOG.md). Other Chromium browsers may work but are untested. Not on the Chrome Web Store yet; install it from source (below).
+**Ebb 0.3.0** supports Chrome 116+ (Manifest V3). See the [changelog](CHANGELOG.md). Other Chromium browsers may work but are untested. Install Ebb as an unpacked extension using the steps below.
 
 ## What it does
 
@@ -58,12 +58,12 @@ Most tab tools ask you to do the work: save sessions, sort groups, decide what t
 
 ## Install
 
-1. Get the code: `git clone https://github.com/ste-al/ebb.git` (or download the ZIP and unpack it).
+1. Download `ebb-0.3.0.zip` from [GitHub Releases](https://github.com/ste-al/ebb/releases) and extract it to a folder you plan to keep. You can also clone the repository with `git clone https://github.com/ste-al/ebb.git`.
 2. Open `chrome://extensions` and turn on **Developer mode**.
-3. Click **Load unpacked** and choose the `extension` folder.
+3. Click **Load unpacked** and choose the folder containing `manifest.json`. For the release ZIP, choose the extracted folder. For a source checkout, choose the `extension` subfolder.
 4. Pin Ebb from the puzzle-piece menu. Click its icon (or press <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) to open the side panel.
 
-A welcome page explains the stages and lets you pick a pace. To update, pull the latest code and click the reload icon on Ebb's card in `chrome://extensions`.
+A welcome page explains the stages and lets you pick a pace. To update, replace the files in the same folder or pull the latest code, then click the reload icon on Ebb's card in `chrome://extensions`. Keep the existing installation so Ebb retains its local data.
 
 ## Using it
 

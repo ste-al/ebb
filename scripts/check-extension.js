@@ -15,7 +15,11 @@ const exists = (rel, from = EXT) => fs.existsSync(path.join(from, rel));
 
 const manifest = JSON.parse(fs.readFileSync(path.join(EXT, 'manifest.json'), 'utf8'));
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
 if (manifest.version !== pkg.version) fail(`manifest version ${manifest.version} differs from package.json ${pkg.version}`);
+if (lock.version !== pkg.version || lock.packages?.['']?.version !== pkg.version) {
+  fail(`package-lock.json and its root package must both match package.json ${pkg.version}`);
+}
 if (manifest.manifest_version !== 3) fail('manifest_version must be 3');
 
 const referenced = [
